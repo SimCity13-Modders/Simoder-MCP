@@ -222,7 +222,7 @@ impl BuiltinToolId {
                 ToolAnnotations::read_only(true),
             ),
             Self::SimoderGetRuntimeState => (
-                "Read Simoder mods, resolved overrides, pending changes, conflicts and resource observations.",
+                "Inspect the current loader mod snapshot when supported, otherwise report filesystem observations as unavailable runtime state.",
                 json!({"type": "object", "properties": {}}),
                 ToolAnnotations::read_only(true),
             ),
@@ -247,7 +247,7 @@ impl BuiltinToolId {
                 ToolAnnotations::read_only(false),
             ),
             Self::SimoderSetModEnabled => (
-                "Enable or disable one exact discovered mod ID through the running Simoder DLL and return its committed generation.",
+                "Enable or disable one exact discovered authoring mod ID through the running Simoder DLL and report the committed setting.",
                 json!({"type": "object", "properties": {"modId": {"type": "string"}, "enabled": {"type": "boolean"}}, "required": ["modId", "enabled"]}),
                 ToolAnnotations::mutating(false, false),
             ),

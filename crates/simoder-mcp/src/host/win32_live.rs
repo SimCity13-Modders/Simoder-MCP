@@ -71,6 +71,8 @@ pub struct LiveWindowInfo {
     pub process_id: u32,
     /// Window title text.
     pub title: String,
+    /// Win32 window class used to distinguish the game from auxiliary windows.
+    pub class_name: String,
     /// Outer window left screen coordinate.
     pub left: i32,
     /// Outer window top screen coordinate.
@@ -212,6 +214,7 @@ unsafe extern "system" {
     fn GetClientRect(hwnd: Hwnd, lp_rect: *mut Rect) -> i32;
     fn ClientToScreen(hwnd: Hwnd, lp_point: *mut Point) -> i32;
     fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
+    fn GetClassNameW(hwnd: Hwnd, lp_class_name: *mut u16, n_max_count: i32) -> i32;
     fn GetForegroundWindow() -> Hwnd;
     fn GetWindowDC(hwnd: Hwnd) -> Hdc;
     fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
@@ -442,11 +445,20 @@ pub fn list_process_windows(target_pid: u32) -> Vec<LiveWindowInfo> {
             String::new()
         };
 
+        let mut class_buf = [0u16; 256];
+        // SAFETY: The buffer is writable and hwnd is supplied by EnumWindows.
+        let class_len = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
+        let class_name = if class_len > 0 {
+            String::from_utf16_lossy(&class_buf[..class_len as usize])
+        } else {
+            String::new()
+        };
         let hwnd_val = hwnd as usize;
         state.windows.push(LiveWindowInfo {
             handle: hwnd_val,
             process_id: pid,
             title,
+            class_name,
             left: wr.left,
             top: wr.top,
             width,
@@ -480,13 +492,63 @@ pub fn capture_process_window_for_target(
     pid: u32,
     target: &str,
 ) -> Result<(LiveWindowInfo, String), String> {
-    let win = if target.eq_ignore_ascii_case("console") {
-        select_console_window(pid)?
-    } else {
-        select_primary_window(pid)?
-    };
+    let win = select_window_for_target(pid, target)?;
     let png_base64 = capture_hwnd_png(&win)?;
     Ok((win, png_base64))
+}
+
+/// Resolve an explicitly named window owned by the game process.
+pub fn select_window_for_target(pid: u32, target: &str) -> Result<LiveWindowInfo, String> {
+    if target.eq_ignore_ascii_case("console") {
+        select_console_window(pid)
+    } else if target.eq_ignore_ascii_case("simcity") {
+        select_game_window(pid)
+    } else if target.eq_ignore_ascii_case("auto") {
+        select_primary_window(pid)
+    } else {
+        Err("target must be auto, simcity, or console".into())
+    }
+}
+
+/// Select the uniquely identified game canvas, never an auxiliary window.
+pub fn select_game_window(pid: u32) -> Result<LiveWindowInfo, String> {
+    select_game_window_from(list_process_windows(pid), pid)
+}
+
+/// Reject missing or ambiguous game windows instead of selecting an unrelated window.
+fn select_game_window_from(windows: Vec<LiveWindowInfo>, pid: u32) -> Result<LiveWindowInfo, String> {
+    let mut candidates = windows.into_iter().filter(|window| window.class_name == "Canvas");
+    let window = candidates.next().ok_or_else(|| format!("no visible game Canvas window found for pid {pid}"))?;
+    if candidates.next().is_some() {
+        return Err(format!("multiple game Canvas windows found for pid {pid}"));
+    }
+    Ok(window)
+}
+
+#[cfg(test)]
+mod game_window_selection_tests {
+    use super::{LiveWindowInfo, select_game_window_from};
+
+    /// Construct a window observation for safe target-selection tests.
+    fn window(handle: usize, class_name: &str, foreground: bool) -> LiveWindowInfo {
+        LiveWindowInfo {
+            handle, process_id: 42, title: String::new(), class_name: class_name.into(),
+            left: 0, top: 0, width: 100, height: 100, client_left: 0, client_top: 0,
+            client_width: 100, client_height: 100, is_foreground: foreground,
+        }
+    }
+
+    #[test]
+    fn selects_canvas_even_when_gallery_is_foreground() {
+        let windows = vec![window(1, "Canvas", false), window(2, "tao window", true)];
+        assert_eq!(select_game_window_from(windows, 42).unwrap().handle, 1);
+    }
+
+    #[test]
+    fn rejects_missing_or_ambiguous_canvas() {
+        assert!(select_game_window_from(vec![window(2, "tao window", true)], 42).is_err());
+        assert!(select_game_window_from(vec![window(1, "Canvas", false), window(2, "Canvas", true)], 42).is_err());
+    }
 }
 
 /// Select the visible `"Simoder Developer Console"` window owned by `pid`.

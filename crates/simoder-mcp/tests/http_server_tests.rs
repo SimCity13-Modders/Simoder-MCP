@@ -2,7 +2,7 @@
 
 //! Integration tests for the in-process Streamable HTTP MCP transport (`http_server.rs`).
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 
@@ -16,19 +16,27 @@ fn send_http(addr: SocketAddr, req: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect to loopback HTTP MCP");
     stream.write_all(req.as_bytes()).expect("write HTTP request");
     stream.flush().expect("flush HTTP request");
-    let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read HTTP response");
-
-    let (head, body) = response
-        .split_once("\r\n\r\n")
-        .unwrap_or((&response, ""));
+    let mut reader = BufReader::new(stream);
+    let mut head = String::new();
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).expect("read HTTP header") > 0);
+        if line == "\r\n" { break; }
+        if let Some(value) = line.strip_prefix("Content-Length: ") {
+            length = Some(value.trim().parse::<usize>().expect("valid content length"));
+        }
+        head.push_str(&line);
+    }
+    let mut body = vec![0; length.expect("content length")];
+    reader.read_exact(&mut body).expect("read complete HTTP body");
     let status = head
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    (status, body.to_string())
+    (status, String::from_utf8(body).expect("UTF-8 body"))
 }
 
 #[test]
@@ -59,6 +67,22 @@ fn streamable_http_server_serves_health_and_mcp_only_while_admitted_and_closes_o
     )
     .expect("start ephemeral HTTP MCP server");
     let addr = server.local_addr();
+
+    // Unauthenticated input cannot force unbounded request, header, or chunk lines.
+    let long_line = "a".repeat(8193);
+    let oversized_request = format!("GET /{long_line} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+    assert_eq!(send_http(addr, &oversized_request).0, 400);
+    let oversized_header = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nX-Test: {long_line}\r\n\r\n");
+    assert_eq!(send_http(addr, &oversized_header).0, 400);
+    let many_headers = "X-Test: 1234567890\r\n".repeat(1800);
+    let oversized_headers = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\n{many_headers}\r\n");
+    assert_eq!(send_http(addr, &oversized_headers).0, 431);
+    let oversized_chunk = format!("POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer tok-http\r\nTransfer-Encoding: chunked\r\n\r\n{long_line}\r\n");
+    assert_eq!(send_http(addr, &oversized_chunk).0, 400);
+    let anonymous_large = format!("POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 33554432\r\n\r\n");
+    assert_eq!(send_http(addr, &anonymous_large).0, 401);
+    let unicode_origin = format!("POST /mcp HTTP/1.1\r\nHost: {addr}\r\nOrigin: aaaaaaé.example\r\nAuthorization: Bearer tok-http\r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(send_http(addr, &unicode_origin).0, 403);
 
     // Reject non-loopback bind addresses unconditionally (plaintext non-loopback forbidden per ADR 0001).
     assert!(
