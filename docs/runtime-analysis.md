@@ -1,5 +1,9 @@
 # Game-owned memory analysis and REA
 
+> The current Rust native MCP backend does not implement `simoder_export_game_code`.
+> It returns an unavailable error. The export workflow and acceptance record below
+> describe a previous broker implementation, not the current native backend.
+
 SimCity can run elevated after EA's UAC prompt. The DLL starts DevBridge and MCP
 inside its owned service job, inheriting the game's token. The external MCP
 client does not need to read elevated process memory itself. It talks to the

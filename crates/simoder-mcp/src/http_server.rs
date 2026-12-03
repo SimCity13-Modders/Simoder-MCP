@@ -14,6 +14,18 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
+
+/// Read one complete bounded HTTP line without allocating from untrusted length.
+fn read_bounded_line<R: BufRead>(reader: &mut R, line: &mut String, limit: usize) -> std::io::Result<usize> {
+    line.clear();
+    let n = reader.take((limit as u64) + 1).read_line(line)?;
+    if n > limit || (n != 0 && !line.ends_with('\n')) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "HTTP line exceeds limit or is incomplete"));
+    }
+    Ok(n)
+}
 
 struct ConnectionGuard(Arc<AtomicUsize>);
 
@@ -148,12 +160,14 @@ fn accept_loop(
                 let guard = ConnectionGuard(Arc::clone(&active_connections));
                 let conn_engine = Arc::clone(&engine);
                 let conn_session = default_session_id.clone();
-                let _ = thread::Builder::new()
+                if let Err(error) = thread::Builder::new()
                     .name("simoder-mcp-conn".to_string())
                     .spawn(move || {
                         let _guard = guard;
                         handle_connection(stream, &conn_engine, &conn_session);
-                    });
+                    }) {
+                    eprintln!("Simoder MCP: failed to start connection worker: {error}");
+                }
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(15));
@@ -170,15 +184,23 @@ fn handle_connection(
     engine: &Arc<McpServerEngine>,
     default_session_id: &str,
 ) {
-    let Ok(cloned) = stream.try_clone() else {
-        return;
+    let cloned = match stream.try_clone() {
+        Ok(cloned) => cloned,
+        Err(error) => {
+            eprintln!("Simoder MCP: failed to clone HTTP connection: {error}");
+            return;
+        }
     };
     let mut reader = BufReader::new(cloned);
 
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-        return;
-    }
+    let request_bytes = match read_bounded_line(&mut reader, &mut request_line, MAX_HTTP_LINE_BYTES) {
+        Ok(n) if n > 0 => n,
+        _ => {
+            write_http_response(&mut stream, "400 Bad Request", "text/plain", b"Malformed or oversized HTTP request line", None);
+            return;
+        }
+    };
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         write_http_response(&mut stream, "400 Bad Request", "text/plain", b"Malformed HTTP request line", None);
@@ -195,10 +217,22 @@ fn handle_connection(
     let mut host_header: Option<String> = None;
     let mut origin_header: Option<String> = None;
 
+    let mut header_bytes = request_bytes;
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line).unwrap_or(0);
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let n = match read_bounded_line(&mut reader, &mut line, MAX_HTTP_LINE_BYTES) {
+            Ok(n) if n > 0 => n,
+            _ => {
+                write_http_response(&mut stream, "400 Bad Request", "text/plain", b"Malformed or oversized HTTP headers", None);
+                return;
+            }
+        };
+        header_bytes = header_bytes.saturating_add(n);
+        if header_bytes > MAX_HTTP_HEADER_BYTES {
+            write_http_response(&mut stream, "431 Request Header Fields Too Large", "text/plain", b"HTTP headers exceed limit", None);
+            return;
+        }
+        if line == "\r\n" || line == "\n" {
             break;
         }
         if let Some((name, val)) = line.trim_end().split_once(':') {
@@ -228,6 +262,30 @@ fn handle_connection(
                 origin_header = Some(trimmed_val.to_string());
             }
         }
+    }
+
+    if method == "POST" && path == MCP_HTTP_ENDPOINT_PATH {
+        if !is_valid_loopback_host(host_header.as_deref()) {
+            write_jsonrpc_http_error(&mut stream, "403 Forbidden", -32001, "Rejected non-loopback or missing Host header");
+            return;
+        }
+        if origin_header.as_deref().is_some_and(|origin| !is_valid_loopback_origin(origin)) {
+            write_jsonrpc_http_error(&mut stream, "403 Forbidden", -32001, "Rejected non-loopback Origin header");
+            return;
+        }
+        let Some(token) = auth_bearer.as_deref().filter(|t| !t.is_empty()) else {
+            write_jsonrpc_http_error(&mut stream, "401 Unauthorized", -32001, "Missing Authorization Bearer token");
+            return;
+        };
+        let session_id = session_header.as_deref().unwrap_or(default_session_id);
+        let authorized = engine.with_auth_mut(|auth| auth.authorize_call(session_id, token, &[]).is_ok());
+        if !authorized {
+            write_jsonrpc_http_error(&mut stream, "401 Unauthorized", -32001, "Session authorization failed");
+            return;
+        }
+    } else if content_length != 0 || is_chunked {
+        write_http_response(&mut stream, "400 Bad Request", "text/plain", b"Unexpected HTTP body", None);
+        return;
     }
 
     let body = if is_chunked {
@@ -314,27 +372,6 @@ fn handle_connection(
             write_http_response(&mut stream, "204 No Content", "text/plain", b"", None);
         }
         ("POST", MCP_HTTP_ENDPOINT_PATH) => {
-            if !is_valid_loopback_host(host_header.as_deref()) {
-                write_jsonrpc_http_error(
-                    &mut stream,
-                    "403 Forbidden",
-                    -32001,
-                    "Rejected non-loopback or missing Host header (DNS rebinding protection)",
-                );
-                return;
-            }
-            if let Some(origin) = origin_header.as_deref()
-                && !is_valid_loopback_origin(origin)
-            {
-                write_jsonrpc_http_error(
-                    &mut stream,
-                    "403 Forbidden",
-                    -32001,
-                    "Rejected non-loopback Origin header",
-                );
-                return;
-            }
-
             let Ok(body_str) = std::str::from_utf8(&body) else {
                 write_http_response(
                     &mut stream,
@@ -401,8 +438,7 @@ fn read_chunked_body<R: BufRead>(
     let mut out = Vec::new();
     let mut line = String::new();
     loop {
-        line.clear();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        if read_bounded_line(reader, &mut line, MAX_HTTP_LINE_BYTES).unwrap_or(0) == 0 {
             return Err(ChunkedReadError::Malformed);
         }
         let size_hex = line
@@ -415,10 +451,17 @@ fn read_chunked_body<R: BufRead>(
             return Err(ChunkedReadError::Malformed);
         };
         if chunk_len == 0 {
+            let mut trailer_bytes = 0usize;
             loop {
-                line.clear();
-                let n = reader.read_line(&mut line).unwrap_or(0);
-                if n == 0 || line == "\r\n" || line == "\n" {
+                let n = read_bounded_line(reader, &mut line, MAX_HTTP_LINE_BYTES).unwrap_or(0);
+                if n == 0 {
+                    return Err(ChunkedReadError::Malformed);
+                }
+                trailer_bytes = trailer_bytes.saturating_add(n);
+                if trailer_bytes > MAX_HTTP_HEADER_BYTES {
+                    return Err(ChunkedReadError::TooLarge);
+                }
+                if line == "\r\n" || line == "\n" {
                     break;
                 }
             }
@@ -432,8 +475,7 @@ fn read_chunked_body<R: BufRead>(
         if reader.read_exact(&mut out[start..]).is_err() {
             return Err(ChunkedReadError::Malformed);
         }
-        line.clear();
-        let crlf_n = reader.read_line(&mut line).unwrap_or(0);
+        let crlf_n = read_bounded_line(reader, &mut line, 2).unwrap_or(0);
         if crlf_n == 0 || (line != "\r\n" && line != "\n") {
             return Err(ChunkedReadError::Malformed);
         }
@@ -462,9 +504,9 @@ fn is_valid_loopback_host(host: Option<&str>) -> bool {
 
 fn is_valid_loopback_origin(origin: &str) -> bool {
     let trimmed = origin.trim();
-    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    let rest = if trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
         &trimmed[7..]
-    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    } else if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
         &trimmed[8..]
     } else {
         return false;
@@ -507,9 +549,7 @@ fn write_http_response(
         header.push_str(&format!("{k}: {v}\r\n"));
     }
     header.push_str("\r\n");
-    let _ = stream.write_all(header.as_bytes());
-    if !body.is_empty() {
-        let _ = stream.write_all(body);
+    if let Err(error) = stream.write_all(header.as_bytes()).and_then(|()| stream.write_all(body)).and_then(|()| stream.flush()) {
+        eprintln!("Simoder MCP: failed to write HTTP response: {error}");
     }
-    let _ = stream.flush();
 }

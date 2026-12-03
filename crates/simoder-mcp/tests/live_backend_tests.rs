@@ -13,6 +13,19 @@ use simoder_mcp::{
     RoadDrawType, UiJsEvalFn,
 };
 
+/// A live backend must not report fixture success for unsupported host operations.
+#[test]
+fn unavailable_live_operations_fail_closed() {
+    let backend = LiveHostBackend::new(std::process::id(), None);
+    assert!(backend.set_mod_enabled("project-orion", true).is_err());
+    assert!(backend.set_mod_enabled("project-orion", false).is_err());
+    assert!(backend.export_game_code().is_err());
+    assert!(backend.unlock_debug_tools(None, None).is_err());
+    assert!(backend.get_bridge_telemetry(None).is_err());
+    assert_eq!(backend.get_capabilities()["result"]["loaderControlReady"], false);
+    assert_eq!(backend.get_capabilities()["result"]["openScpExtensions"], json!(["simoder_inspect_sldelta"]));
+}
+
 #[test]
 fn live_backend_reads_real_logs_and_runtime_state_from_game_root() {
     let dir = tempfile::tempdir().unwrap();
@@ -25,6 +38,7 @@ fn live_backend_reads_real_logs_and_runtime_state_from_game_root() {
         logs_dir.join("sc13modloader.log"),
         "[10:00:00] [LOADER] [simoder-d3d9] [INFO] Boot OK\n\
          [10:00:01] [MOD] [sample.mod] [INFO] Sample mod initialized\n\
+         [10:00:01] [MOD] [other.mod] [INFO] mentions sample.mod without owning it\n\
          [10:00:02] [MOD] [other.mod] [WARN] Other warning\n",
     )
     .unwrap();
@@ -39,7 +53,7 @@ fn live_backend_reads_real_logs_and_runtime_state_from_game_root() {
     let backend = LiveHostBackend::new(std::process::id(), Some(dir.path().to_path_buf()));
 
     let all_logs = backend.get_logs(None, 10).unwrap();
-    assert_eq!(all_logs["result"]["lines"].as_array().unwrap().len(), 3);
+    assert_eq!(all_logs["result"]["lines"].as_array().unwrap().len(), 4);
 
     let filtered = backend.get_logs(Some("sample.mod"), 10).unwrap();
     let lines = filtered["result"]["lines"].as_array().unwrap();
@@ -47,8 +61,8 @@ fn live_backend_reads_real_logs_and_runtime_state_from_game_root() {
     assert!(lines[0].as_str().unwrap().contains("Sample mod initialized"));
 
     let runtime_state = backend.get_runtime_state().unwrap();
-    assert_eq!(runtime_state["result"]["available"], true);
-    assert_eq!(runtime_state["result"]["fresh"], true);
+    assert_eq!(runtime_state["result"]["available"], false);
+    assert_eq!(runtime_state["result"]["fresh"], false);
     let mods = runtime_state["result"]["snapshot"]["discoveredMods"]
         .as_array()
         .unwrap();
@@ -232,6 +246,18 @@ fn mcp_tools_call_forwards_audit_logs_to_host_logger() {
     auth.register_full_session("sess-log", "client", "tok-log");
     let engine = McpServerEngine::new(lifecycle, auth, backend);
 
+    for (name, arguments) in [
+        ("simoder_set_mod_enabled", json!({"modId": "project-orion", "enabled": true})),
+        ("simoder_export_game_code", json!({})),
+        ("simoder_unlock_debug_tools", json!({})),
+        ("simoder_get_bridge_telemetry", json!({})),
+    ] {
+        let req = json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}});
+        let response = engine.handle_jsonrpc(&req, "sess-log", "tok-log").unwrap().unwrap();
+        assert_eq!(response["result"]["isError"], true, "{name}: {response}");
+    }
+
     let req = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -310,6 +336,7 @@ fn live_backend_discovers_and_invokes_host_external_mod_tools() {
     };
 
     let backend = Arc::new(LiveHostBackend::new(std::process::id(), None).with_external_tools(Some(bridge)));
+    assert_eq!(backend.get_capabilities()["result"]["decoupledModToolsRegistered"], 1);
     let lifecycle = Arc::new(NativeMcpLifecycle::new());
     let mut desc = SdModuleDescriptorV2::new_for_query();
     assert_eq!(lifecycle.query_v2(SD_U2A_HOST_VERSION, &mut desc), SdResult::Ok);
@@ -348,4 +375,99 @@ fn live_backend_discovers_and_invokes_host_external_mod_tools() {
         .unwrap()
         .unwrap();
     assert!(call_resp.to_string().contains("#btn-play"));
+}
+
+/// Unauthenticated external calls must not consult host tool discovery.
+#[test]
+fn external_tool_discovery_requires_authentication() {
+    use simoder_mcp::{HostExternalToolsBridge, McpAuthManager, McpServerEngine,
+        NativeMcpLifecycle, SdHandle, SdHostApiV2, SdResult};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_bridge = Arc::clone(&calls);
+    let bridge = HostExternalToolsBridge {
+        list_tools: Arc::new(move || {
+            calls_for_bridge.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        }),
+        invoke_tool: Arc::new(|_, _, _| panic!("unregistered tool must not run")),
+    };
+    let backend = Arc::new(LiveHostBackend::new(std::process::id(), None).with_external_tools(Some(bridge)));
+    let lifecycle = Arc::new(NativeMcpLifecycle::new());
+    let owner = SdHandle { slot: 1, generation: 1 };
+    assert_eq!(lifecycle.prepare_v2(&SdHostApiV2::new(owner)), SdResult::Ok);
+    assert_eq!(lifecycle.admit_v2(owner), SdResult::Ok);
+    let mut auth = McpAuthManager::new(1);
+    auth.register_full_session("session", "client", "token");
+    let engine = McpServerEngine::new(lifecycle, auth, backend);
+    let request = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+        "params":{"name":"external.unknown", "arguments":{}}});
+
+    let denied = engine.handle_jsonrpc(&request, "session", "wrong").unwrap().unwrap();
+    assert_eq!(denied["result"]["isError"], true);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let unknown = engine.handle_jsonrpc(&request, "session", "token").unwrap().unwrap();
+    assert_eq!(unknown["result"]["isError"], true);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// Denial logging may reenter authentication without waiting for the caller's lock.
+#[test]
+fn denial_logging_does_not_hold_auth_lock() {
+    use parking_lot::Mutex;
+    use simoder_mcp::{ExternalModTool, HostExternalToolsBridge, McpAuthManager, McpServerEngine,
+        NativeMcpLifecycle, SdHandle, SdHostApiV2, SdResult, ToolAnnotations, ToolDefinition,
+        host::HostLogFn};
+    use std::{sync::{Weak, mpsc}, time::Duration};
+
+    let engine_slot: Arc<Mutex<Weak<McpServerEngine>>> = Arc::new(Mutex::new(Weak::new()));
+    let engine_for_log = Arc::clone(&engine_slot);
+    let unlocked = Arc::new(AtomicUsize::new(0));
+    let unlocked_for_log = Arc::clone(&unlocked);
+    let logger: HostLogFn = Arc::new(move |_, _, _| {
+        let Some(engine) = engine_for_log.lock().upgrade() else { return };
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            engine.with_auth_mut(|_| ());
+            let _ = sender.send(());
+        });
+        if receiver.recv_timeout(Duration::from_secs(2)).is_ok() {
+            unlocked_for_log.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let tool = ExternalModTool {
+        owner_mod_id: "test.mod".to_string(),
+        owner_generation: 1,
+        definition: ToolDefinition {
+            name: "test.external".to_string(),
+            description: "Test external authorization".to_string(),
+            input_schema: json!({"type":"object"}),
+            output_schema: None,
+            annotations: ToolAnnotations::read_only(true),
+        },
+        required_grants: vec!["mods.control".to_string()],
+    };
+    let bridge = HostExternalToolsBridge {
+        list_tools: Arc::new(move || vec![tool.clone()]),
+        invoke_tool: Arc::new(|_, _, _| panic!("denied tool must not run")),
+    };
+    let backend = Arc::new(LiveHostBackend::new(std::process::id(), None)
+        .with_external_tools(Some(bridge)).with_host_log(Some(logger)));
+    let lifecycle = Arc::new(NativeMcpLifecycle::new());
+    let owner = SdHandle { slot: 1, generation: 1 };
+    assert_eq!(lifecycle.prepare_v2(&SdHostApiV2::new(owner)), SdResult::Ok);
+    assert_eq!(lifecycle.admit_v2(owner), SdResult::Ok);
+    let mut auth = McpAuthManager::new(1);
+    auth.register_session("session", "client", "token", true, ["session.read".to_string()]);
+    let engine = Arc::new(McpServerEngine::new(lifecycle, auth, backend));
+    *engine_slot.lock() = Arc::downgrade(&engine);
+
+    for (name, token) in [("simoder_get_service_info", "wrong"),
+        ("test.external", "wrong"), ("test.external", "token")] {
+        let request = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":name, "arguments":{}}});
+        let response = engine.handle_jsonrpc(&request, "session", token).unwrap().unwrap();
+        assert_eq!(response["result"]["isError"], true);
+    }
+    assert_eq!(unlocked.load(Ordering::SeqCst), 3);
 }

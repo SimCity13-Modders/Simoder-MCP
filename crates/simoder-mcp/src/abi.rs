@@ -194,6 +194,10 @@ pub struct SdSemanticHostApiV2 {
         out_cap: usize,
         out_len: *mut usize,
     ) -> u32,
+    /// Optional v4 game-thread mod lifecycle action.
+    pub set_mod_enabled: Option<extern "C" fn(*const u8, usize, u32, *mut u8, usize, *mut usize) -> u32>,
+    /// Optional v4 current loader snapshot callback.
+    pub runtime_snapshot: Option<extern "C" fn(*mut u8, usize, *mut usize) -> u32>,
 }
 
 pub(crate) static HOST_SEMANTIC_API_PTR: AtomicUsize = AtomicUsize::new(0);
@@ -337,13 +341,22 @@ impl NativeMcpLifecycle {
 
     /// Safe implementation of `SimoderModule_QuiesceV2` (idempotent, nonblocking, immediately closes MCP admission).
     pub fn quiesce_v2(&self, owner: SdHandle) -> SdResult {
-        let mut gens = self.generations.lock();
-        let Some(slot) = gens.iter_mut().find(|g| g.owner == owner) else {
-            return SdResult::Stale;
-        };
-        if slot.state != ModuleScopeState::Drained {
+        self.quiesce_then(owner, || {})
+    }
+
+    /// Close admission for the specified live generation before running teardown.
+    fn quiesce_then(&self, owner: SdHandle, teardown: impl FnOnce()) -> SdResult {
+        {
+            let mut gens = self.generations.lock();
+            let Some(slot) = gens.iter_mut().find(|g| g.owner == owner) else {
+                return SdResult::Stale;
+            };
+            if slot.state == ModuleScopeState::Drained {
+                return SdResult::Ok;
+            }
             slot.state = ModuleScopeState::Stopping;
         }
+        teardown();
         SdResult::Ok
     }
 
@@ -403,6 +416,7 @@ impl NativeMcpLifecycle {
 
 static GLOBAL_LIFECYCLE: OnceLock<Arc<NativeMcpLifecycle>> = OnceLock::new();
 static GLOBAL_HTTP_SERVER: OnceLock<Mutex<Option<McpHttpServerHandle>>> = OnceLock::new();
+static GLOBAL_LIFECYCLE_EXPORT_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(not(test))]
 static GLOBAL_SINGLETON_MUTEX: OnceLock<Mutex<usize>> = OnceLock::new();
 
@@ -583,6 +597,8 @@ fn start_global_http_server_on_admit() -> SdResult {
             crate::abi_bridges::host_eval_ui_js_bridge(),
         )
         .with_host_log(log_bridge.clone())
+        .with_mod_control(crate::abi_bridges::host_mod_control_bridge())
+        .with_runtime_snapshot(crate::abi_bridges::host_runtime_snapshot_bridge())
         .with_external_tools(crate::abi_bridges::host_external_tools_bridge(log_bridge)),
     );
     let engine = Arc::new(McpServerEngine::new(lifecycle, auth, backend));
@@ -636,6 +652,7 @@ pub extern "C" fn SimoderModule_QueryV2(
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn SimoderModule_PrepareV2(host: Option<&SdHostApiV2>) -> SdResult {
+    let _lifecycle_guard = GLOBAL_LIFECYCLE_EXPORT_LOCK.lock();
     let Some(host_ref) = host else {
         return SdResult::Invalid;
     };
@@ -651,6 +668,7 @@ pub extern "C" fn SimoderModule_PrepareV2(host: Option<&SdHostApiV2>) -> SdResul
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn SimoderModule_AdmitV2(owner: SdHandle) -> SdResult {
+    let _lifecycle_guard = GLOBAL_LIFECYCLE_EXPORT_LOCK.lock();
     let res = global_mcp_lifecycle().admit_v2(owner);
     #[cfg(not(test))]
     if res == SdResult::Ok {
@@ -668,9 +686,11 @@ pub extern "C" fn SimoderModule_AdmitV2(owner: SdHandle) -> SdResult {
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn SimoderModule_QuiesceV2(owner: SdHandle) -> SdResult {
-    HOST_SEMANTIC_API_PTR.store(0, Ordering::Release);
-    stop_global_http_server();
-    global_mcp_lifecycle().quiesce_v2(owner)
+    let _lifecycle_guard = GLOBAL_LIFECYCLE_EXPORT_LOCK.lock();
+    global_mcp_lifecycle().quiesce_then(owner, || {
+        HOST_SEMANTIC_API_PTR.store(0, Ordering::Release);
+        stop_global_http_server();
+    })
 }
 
 /// Required undecorated C ABI v2 export (`SimoderModule_DrainV2`) confirming no in-flight MCP tool calls remain.
@@ -678,7 +698,65 @@ pub extern "C" fn SimoderModule_QuiesceV2(owner: SdHandle) -> SdResult {
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn SimoderModule_DrainV2(owner: SdHandle) -> SdResult {
-    HOST_SEMANTIC_API_PTR.store(0, Ordering::Release);
-    stop_global_http_server();
-    global_mcp_lifecycle().drain_v2(owner)
+    let _lifecycle_guard = GLOBAL_LIFECYCLE_EXPORT_LOCK.lock();
+    let lifecycle = global_mcp_lifecycle();
+    let result = lifecycle.quiesce_then(owner, || {
+        HOST_SEMANTIC_API_PTR.store(0, Ordering::Release);
+        stop_global_http_server();
+    });
+    if result != SdResult::Ok {
+        return result;
+    }
+    lifecycle.drain_v2(owner)
+}
+
+#[cfg(test)]
+mod quiesce_tests {
+    use super::*;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    /// Admission is closed before teardown can block, while existing calls remain drainable.
+    #[test]
+    fn quiesce_closes_admission_before_teardown() {
+        let lifecycle = Arc::new(NativeMcpLifecycle::new());
+        let owner = SdHandle { slot: 1, generation: 1 };
+        assert_eq!(lifecycle.prepare_v2(&SdHostApiV2::new(owner)), SdResult::Ok);
+        assert_eq!(lifecycle.admit_v2(owner), SdResult::Ok);
+        assert_eq!(lifecycle.try_enter_call(), Ok(owner));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let worker_lifecycle = Arc::clone(&lifecycle);
+        let worker = std::thread::spawn(move || {
+            worker_lifecycle.quiesce_then(owner, || {
+                entered_tx.send(()).unwrap();
+                finish_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            })
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(lifecycle.try_enter_call(), Err(SdResult::NotReady));
+        assert_eq!(lifecycle.drain_v2(owner), SdResult::Busy);
+        lifecycle.leave_call(owner);
+        finish_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), SdResult::Ok);
+        assert_eq!(lifecycle.drain_v2(owner), SdResult::Ok);
+    }
+
+    /// Unknown or already drained owners cannot tear down another live generation.
+    #[test]
+    fn stale_and_drained_owners_cannot_run_teardown() {
+        let lifecycle = NativeMcpLifecycle::new();
+        let old = SdHandle { slot: 1, generation: 1 };
+        let current = SdHandle { slot: 2, generation: 2 };
+        assert_eq!(lifecycle.prepare_v2(&SdHostApiV2::new(old)), SdResult::Ok);
+        assert_eq!(lifecycle.admit_v2(old), SdResult::Ok);
+        assert_eq!(lifecycle.quiesce_v2(old), SdResult::Ok);
+        assert_eq!(lifecycle.drain_v2(old), SdResult::Ok);
+        assert_eq!(lifecycle.prepare_v2(&SdHostApiV2::new(current)), SdResult::Ok);
+        assert_eq!(lifecycle.admit_v2(current), SdResult::Ok);
+        let unexpected = || panic!("teardown must not run for a stale generation");
+        assert_eq!(lifecycle.quiesce_then(old, unexpected), SdResult::Ok);
+        assert_eq!(lifecycle.quiesce_then(SdHandle { slot: 99, generation: 99 }, unexpected), SdResult::Stale);
+        assert_eq!(lifecycle.active_owner(), Some(current));
+    }
 }

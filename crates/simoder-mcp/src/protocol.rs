@@ -256,11 +256,11 @@ impl McpServerEngine {
         // 1. Check if it is a built-in tool.
         if let Ok(builtin) = tool_name.parse::<BuiltinToolId>() {
             let req_grant = vec![builtin.required_grant().as_str().to_string()];
-            if let Err(auth_err) = self
-                .auth
-                .lock()
-                .authorize_call(session_id, raw_token, &req_grant)
-            {
+            let auth_result = {
+                let auth = self.auth.lock();
+                auth.authorize_call(session_id, raw_token, &req_grant).map(|_| ())
+            };
+            if let Err(auth_err) = auth_result {
                 self.host.log_event(
                     "warn",
                     "simoder-mcp",
@@ -288,6 +288,20 @@ impl McpServerEngine {
             };
         }
 
+        // Authenticate before host discovery; check tool grants after resolving its descriptor.
+        let auth_result = {
+            let auth = self.auth.lock();
+            auth.authorize_call(session_id, raw_token, &[]).map(|_| ())
+        };
+        if let Err(auth_err) = auth_result {
+            self.host.log_event(
+                "warn",
+                "simoder-mcp",
+                &format!("tools/call '{tool_name}' denied: {auth_err}"),
+            );
+            return CallToolResult::error(tool_name, &McpToolError::public(auth_err.to_string()));
+        }
+
         // 2. Otherwise check decoupled external mod tools registered in the host (`ADR-004`).
         let ext_tools = self.host.list_external_mod_tools();
         let Some(ext) = ext_tools.iter().find(|t| t.definition.name == tool_name) else {
@@ -301,11 +315,11 @@ impl McpServerEngine {
                 &McpToolError::public(format!("unknown or unregistered tool '{tool_name}'")),
             );
         };
-        if let Err(auth_err) = self
-            .auth
-            .lock()
-            .authorize_call(session_id, raw_token, &ext.required_grants)
-        {
+        let auth_result = {
+            let auth = self.auth.lock();
+            auth.authorize_call(session_id, raw_token, &ext.required_grants).map(|_| ())
+        };
+        if let Err(auth_err) = auth_result {
             self.host.log_event(
                 "warn",
                 "simoder-mcp",

@@ -5,8 +5,10 @@
 //! real window PNG captures, Win32 viewport input, and `EAWebKit` semantic JS execution via ABI v2.
 
 use std::fs::{self, File};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,6 +32,10 @@ use crate::types::{
 };
 
 const CAPTURE_FRESHNESS_LIMIT: Duration = Duration::from_secs(30);
+/// A host-owned operation that changes the active mod lifecycle state.
+pub(crate) type ModControlFn = Arc<dyn Fn(&str, bool) -> Result<(), String> + Send + Sync>;
+/// Read the loader's current mod snapshot.
+pub(crate) type RuntimeSnapshotFn = Arc<dyn Fn() -> Result<JsonValue, String> + Send + Sync>;
 pub(super) const ROUTER_TIMEOUT_MS: u32 = 8_000;
 
 struct CachedCapture {
@@ -48,6 +54,8 @@ pub struct LiveHostBackend {
     pub(super) js_bridge: Option<UiJsEvalFn>,
     host_log: Option<HostLogFn>,
     external_tools: Option<HostExternalToolsBridge>,
+    mod_control: Option<ModControlFn>,
+    runtime_snapshot: Option<RuntimeSnapshotFn>,
     fallback: StandardHostBackend,
     pub(super) session_mutex: Mutex<()>,
     capture_seq: AtomicU64,
@@ -72,11 +80,25 @@ impl LiveHostBackend {
             js_bridge,
             host_log: None,
             external_tools: None,
+            mod_control: None,
+            runtime_snapshot: None,
             fallback: StandardHostBackend::new(game_pid),
             session_mutex: Mutex::new(()),
             capture_seq: AtomicU64::new(1),
             last_capture: Mutex::new(None),
         }
+    }
+
+    /// Attach the negotiated loader lifecycle callback.
+    pub(crate) fn with_mod_control(mut self, control: Option<ModControlFn>) -> Self {
+        self.mod_control = control;
+        self
+    }
+
+    /// Attach the negotiated loader snapshot callback.
+    pub(crate) fn with_runtime_snapshot(mut self, snapshot: Option<RuntimeSnapshotFn>) -> Self {
+        self.runtime_snapshot = snapshot;
+        self
     }
 
     /// Attach an optional [`HostLogFn`] forwarding MCP events into `Simoder`'s console pipeline.
@@ -226,7 +248,9 @@ impl HostDispatchProvider for LiveHostBackend {
     }
 
     fn export_game_code(&self) -> Result<JsonValue, McpToolError> {
-        self.fallback.export_game_code()
+        Err(McpToolError::public(
+            "Live game-code export is unavailable: no host capture capability is connected",
+        ))
     }
 
     fn log_event(&self, level: &str, source: &str, message: &str) {
@@ -236,20 +260,21 @@ impl HostDispatchProvider for LiveHostBackend {
     }
 
     fn set_mod_enabled(&self, mod_id: &str, enabled: bool) -> Result<JsonValue, McpToolError> {
-        self.fallback.set_mod_enabled(mod_id, enabled)
+        let control = self.mod_control.as_ref().ok_or_else(|| McpToolError::public("Live mod control is unavailable: no host mod-control capability is connected"))?;
+        control(mod_id, enabled).map_err(McpToolError::public)?;
+        Ok(json!({ "result": { "modId": mod_id, "enabled": enabled, "scope": "global", "note": "Region overrides and asynchronous script initialization can change the effective runtime state." } }))
     }
 
     fn close_game(&self) -> Result<JsonValue, McpToolError> {
         #[cfg(windows)]
         {
-            let target = super::win32_live::select_primary_window(self.game_pid).ok();
-            let requested = target
-                .as_ref()
-                .is_some_and(|w| super::win32_live::post_close_window(w.handle));
+            let target = super::win32_live::select_game_window(self.game_pid)
+                .map_err(McpToolError::public)?;
+            let requested = super::win32_live::post_close_window(target.handle);
             Ok(json!({
                 "result": {
                     "requested": requested,
-                    "status": if requested { "close_queued" } else { "no_window_found" },
+                    "status": if requested { "close_queued" } else { "post_failed" },
                     "processId": self.game_pid,
                     "note": "Normal exit requested via WM_CLOSE without force termination."
                 }
@@ -257,7 +282,7 @@ impl HostDispatchProvider for LiveHostBackend {
         }
         #[cfg(not(windows))]
         {
-            self.fallback.close_game()
+            Err(McpToolError::public("Live game close is only supported on Windows"))
         }
     }
 
@@ -372,7 +397,7 @@ impl HostDispatchProvider for LiveHostBackend {
             }
             if cap.captured_at.elapsed() > CAPTURE_FRESHNESS_LIMIT {
                 return Err(McpToolError::public(format!(
-                    "captureId '{capture_id}' expired (>10s old); capture again before clicking"
+                    "captureId '{capture_id}' expired (>30s old); capture again before clicking"
                 )));
             }
             cap.hwnd
@@ -434,7 +459,7 @@ impl HostDispatchProvider for LiveHostBackend {
             }
             if cap.captured_at.elapsed() > CAPTURE_FRESHNESS_LIMIT {
                 return Err(McpToolError::public(format!(
-                    "captureId '{capture_id}' expired (>10s old); capture again before dragging"
+                    "captureId '{capture_id}' expired (>30s old); capture again before dragging"
                 )));
             }
             cap.hwnd
@@ -475,7 +500,7 @@ impl HostDispatchProvider for LiveHostBackend {
         }
     }
 
-    fn send_key(&self, _target: &str, key: AllowedKey) -> Result<JsonValue, McpToolError> {
+    fn send_key(&self, target: &str, key: AllowedKey) -> Result<JsonValue, McpToolError> {
         #[cfg(windows)]
         {
             let vk = match key {
@@ -483,7 +508,7 @@ impl HostDispatchProvider for LiveHostBackend {
                 AllowedKey::Enter => super::win32_live::VK_RETURN,
                 AllowedKey::Space => super::win32_live::VK_SPACE,
             };
-            let win = super::win32_live::select_primary_window(self.game_pid)
+            let win = super::win32_live::select_window_for_target(self.game_pid, target)
                 .map_err(McpToolError::public)?;
             super::win32_live::send_window_key(self.game_pid, win.handle, vk)
                 .map_err(McpToolError::public)?;
@@ -498,7 +523,7 @@ impl HostDispatchProvider for LiveHostBackend {
         }
         #[cfg(not(windows))]
         {
-            let _ = key;
+            let _ = (target, key);
             Err(McpToolError::public(
                 "window key injection is only supported on Windows hosts",
             ))
@@ -586,13 +611,14 @@ impl HostDispatchProvider for LiveHostBackend {
 
     fn get_runtime_state(&self) -> Result<JsonValue, McpToolError> {
         let now = format_utc_now();
+        let loader_state = self.runtime_snapshot.as_ref().map(|snapshot| snapshot().map_err(McpToolError::public)).transpose()?;
         let Some(root) = self.game_root.as_ref() else {
             return Ok(json!({
                 "result": {
-                    "available": false,
-                    "fresh": false,
-                    "message": "gameRoot unavailable for live inspection",
-                    "snapshot": null,
+                    "available": loader_state.is_some(),
+                    "fresh": loader_state.is_some(),
+                    "message": "gameRoot unavailable for filesystem inspection",
+                    "snapshot": {"loaderState": loader_state},
                     "readAtUtc": now
                 }
             }));
@@ -611,9 +637,9 @@ impl HostDispatchProvider for LiveHostBackend {
 
         Ok(json!({
             "result": {
-                "available": true,
-                "fresh": true,
-                "message": "live filesystem observation",
+                "available": loader_state.is_some(),
+                "fresh": loader_state.is_some(),
+                "message": if loader_state.is_some() { "Loader and filesystem observations read now; component snapshots are not atomic" } else { "Runtime snapshot unavailable; snapshot contains filesystem observations only" },
                 "readAtUtc": now,
                 "snapshot": {
                     "gamePid": self.game_pid,
@@ -625,6 +651,7 @@ impl HostDispatchProvider for LiveHostBackend {
                     "regionModsToon": region_mods_raw,
                     "nativeTrustToon": trust_raw,
                     "developerConsole": dev_console,
+                    "loaderState": loader_state,
                 }
             }
         }))
@@ -643,16 +670,13 @@ impl HostDispatchProvider for LiveHostBackend {
             if let Ok(file) = File::open(&log_path) {
                 let reader = BufReader::new(file);
                 let tag = mod_id.map(|id| format!("[{id}]"));
-                let matched: Vec<String> = reader
-                    .lines()
-                    .map_while(Result::ok)
-                    .filter(|line| match (&tag, mod_id) {
-                        (Some(t), Some(raw)) => line.contains(t) || line.contains(raw),
-                        _ => true,
-                    })
-                    .collect();
-                let start = matched.len().saturating_sub(bounded);
-                lines.extend_from_slice(&matched[start..]);
+                let mut matched = VecDeque::with_capacity(bounded);
+                for line in reader.lines().map_while(Result::ok) {
+                    if tag.as_ref().is_some_and(|tag| !line.contains(tag)) { continue; }
+                    if matched.len() == bounded { matched.pop_front(); }
+                    matched.push_back(line);
+                }
+                lines.extend(matched);
             }
         }
 
@@ -668,6 +692,13 @@ impl HostDispatchProvider for LiveHostBackend {
     fn get_capabilities(&self) -> JsonValue {
         let mut caps = self.fallback.get_capabilities();
         caps["result"]["eawebkitSemanticBridgeReady"] = json!(self.js_bridge.is_some());
+        caps["result"]["loaderControlReady"] = json!(self.mod_control.is_some());
+        caps["result"]["decoupledModToolsRegistered"] = json!(self.list_external_mod_tools().len());
+        caps["result"]["openScpExtensions"] = if self.js_bridge.is_some() {
+            json!(["simoder_inspect_sldelta", "simoder_eval_ui_bridge"])
+        } else {
+            json!(["simoder_inspect_sldelta"])
+        };
         caps
     }
 
@@ -677,14 +708,14 @@ impl HostDispatchProvider for LiveHostBackend {
 
     fn unlock_debug_tools(
         &self,
-        category: Option<u32>,
-        ui_category: Option<u32>,
+        _category: Option<u32>,
+        _ui_category: Option<u32>,
     ) -> Result<JsonValue, McpToolError> {
-        self.fallback.unlock_debug_tools(category, ui_category)
+        Err(McpToolError::public("Live debug-tool overlay installation is unavailable"))
     }
 
-    fn get_bridge_telemetry(&self, channel: Option<&str>) -> Result<JsonValue, McpToolError> {
-        self.fallback.get_bridge_telemetry(channel)
+    fn get_bridge_telemetry(&self, _channel: Option<&str>) -> Result<JsonValue, McpToolError> {
+        Err(McpToolError::public("Live bridge telemetry is unavailable"))
     }
 
     fn inspect_sldelta(&self, payload_hex: &str) -> Result<JsonValue, McpToolError> {
@@ -820,5 +851,26 @@ impl HostDispatchProvider for LiveHostBackend {
         }
         self.fallback
             .invoke_external_mod_tool(tool_name, arguments, granted)
+    }
+}
+
+#[cfg(test)]
+mod loader_bridge_tests {
+    use super::*;
+
+    /// Propagate loader success and failure and expose only a real snapshot as fresh.
+    #[test]
+    fn loader_control_and_snapshot_use_host_callbacks() {
+        let backend = LiveHostBackend::new(1, None)
+            .with_mod_control(Some(Arc::new(|id, enabled| {
+                if id == "example.mod" && enabled { Ok(()) } else { Err("rejected".into()) }
+            })))
+            .with_runtime_snapshot(Some(Arc::new(|| Ok(json!({"authoringMods": [{"modId": "example.mod"}]})))));
+        assert_eq!(backend.get_capabilities()["result"]["loaderControlReady"], true);
+        assert_eq!(backend.set_mod_enabled("example.mod", true).unwrap()["result"]["enabled"], true);
+        assert!(backend.set_mod_enabled("unknown", false).is_err());
+        let state = backend.get_runtime_state().unwrap();
+        assert_eq!(state["result"]["fresh"], true);
+        assert_eq!(state["result"]["snapshot"]["loaderState"]["authoringMods"][0]["modId"], "example.mod");
     }
 }

@@ -8,7 +8,7 @@
 //! `Simoder`'s internal runtime crates (`ADR-001`..`ADR-005`).
 
 pub mod abi;
-#[cfg(not(test))]
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) mod abi_bridges;
 pub mod auth;
 pub mod catalog;

@@ -9,6 +9,47 @@ use std::sync::atomic::Ordering;
 
 use crate::abi::{HOST_SEMANTIC_API_PTR, SdHeader, SdResult, SdSemanticHostApiV2};
 
+/// Negotiate the host's v4 mod-control callback without retrying mutations.
+pub(crate) fn host_mod_control_bridge() -> Option<crate::host::live::ModControlFn> {
+    let raw = HOST_SEMANTIC_API_PTR.load(Ordering::Acquire);
+    if raw == 0 { return None; }
+    // SAFETY: The admitted host keeps the table alive for the module lifetime.
+    let header = unsafe { *(raw as *const SdHeader) };
+    let minimum = std::mem::offset_of!(SdSemanticHostApiV2, set_mod_enabled) + size_of::<usize>();
+    if header.version < 4 || (header.size as usize) < minimum { return None; }
+    // SAFETY: Version and size establish that this appended field is present.
+    let callback = unsafe { std::ptr::addr_of!((*(raw as *const SdSemanticHostApiV2)).set_mod_enabled).read() }?;
+    Some(Arc::new(move |id, enabled| {
+        let mut output = vec![0u8; 4096];
+        let mut length = 0;
+        let result = callback(id.as_ptr(), id.len(), u32::from(enabled), output.as_mut_ptr(), output.len(), &mut length);
+        if result == SdResult::Ok as u32 { return Ok(()); }
+        let detail = String::from_utf8_lossy(&output[..length.min(output.len())]);
+        Err(if detail.is_empty() { format!("host mod action failed (code {result})") } else { detail.into_owned() })
+    }))
+}
+
+/// Negotiate the host's read-only current mod snapshot.
+pub(crate) fn host_runtime_snapshot_bridge() -> Option<crate::host::live::RuntimeSnapshotFn> {
+    let raw = HOST_SEMANTIC_API_PTR.load(Ordering::Acquire);
+    if raw == 0 { return None; }
+    // SAFETY: The admitted host keeps the table alive for the module lifetime.
+    let header = unsafe { *(raw as *const SdHeader) };
+    let minimum = std::mem::offset_of!(SdSemanticHostApiV2, runtime_snapshot) + size_of::<usize>();
+    if header.version < 4 || (header.size as usize) < minimum { return None; }
+    // SAFETY: Version and size establish that this appended field is present.
+    let callback = unsafe { std::ptr::addr_of!((*(raw as *const SdSemanticHostApiV2)).runtime_snapshot).read() }?;
+    Some(Arc::new(move || {
+        let mut output = vec![0u8; 1024 * 1024];
+        let mut length = 0;
+        let result = callback(output.as_mut_ptr(), output.len(), &mut length);
+        if result != SdResult::Ok as u32 || length > output.len() {
+            return Err(format!("host runtime snapshot failed (code {result}, size {length})"));
+        }
+        serde_json::from_slice(&output[..length]).map_err(|error| error.to_string())
+    }))
+}
+
 fn emit_bridge_warn(log_fn: &Option<crate::host::HostLogFn>, message: &str) {
     if let Some(log) = log_fn {
         log("warn", "simoder-mcp.abi", message);
@@ -34,10 +75,10 @@ pub(crate) fn host_eval_ui_js_bridge() -> Option<crate::host::UiJsEvalFn> {
         std::ptr::addr_of!((*(raw_ptr as *const SdSemanticHostApiV2)).eval_ui_js).read()
     };
     Some(Arc::new(move |script: &str, arg: &str, timeout_ms: u32| {
-        let mut cap = 64 * 1024;
+        let cap = 4 * 1024 * 1024;
         let mut buf = vec![0u8; cap];
         let mut out_len: usize = 0;
-        let mut code = (eval_fn)(
+        let code = (eval_fn)(
             script.as_ptr(),
             script.len(),
             if arg.is_empty() {
@@ -51,23 +92,11 @@ pub(crate) fn host_eval_ui_js_bridge() -> Option<crate::host::UiJsEvalFn> {
             &mut out_len,
             timeout_ms,
         );
-        if code == SdResult::BufferSmall as u32 && out_len > cap && out_len <= 4 * 1024 * 1024 {
-            cap = out_len;
-            buf.resize(cap, 0);
-            code = (eval_fn)(
-                script.as_ptr(),
-                script.len(),
-                if arg.is_empty() {
-                    std::ptr::null()
-                } else {
-                    arg.as_ptr()
-                },
-                arg.len(),
-                buf.as_mut_ptr(),
-                cap,
-                &mut out_len,
-                timeout_ms,
-            );
+        if code == SdResult::BufferSmall as u32 || out_len > cap {
+            return Err("Host EAWebKit response exceeded its limit; the operation may have executed. Inspect state before retrying.".into());
+        }
+        if code == SdResult::Deadline as u32 {
+            return Err("Host EAWebKit operation timed out and may still execute. Inspect state before retrying.".into());
         }
         let actual_len = out_len.min(buf.len());
         let text = String::from_utf8_lossy(&buf[..actual_len]).into_owned();
@@ -178,10 +207,10 @@ pub(crate) fn host_external_tools_bridge(
         let grants_str = serde_json::to_string(granted).map_err(|e| {
             crate::types::McpToolError::public(format!("failed serializing tool grants: {e}"))
         })?;
-        let mut cap = 64 * 1024;
+        let cap = 256 * 1024;
         let mut buf = vec![0u8; cap];
         let mut out_len: usize = 0;
-        let mut code = (invoke_fn)(
+        let code = (invoke_fn)(
             name.as_ptr(),
             name.len(),
             args_str.as_ptr(),
@@ -192,20 +221,10 @@ pub(crate) fn host_external_tools_bridge(
             cap,
             &mut out_len,
         );
-        if code == SdResult::BufferSmall as u32 && out_len > cap && out_len <= 256 * 1024 {
-            cap = out_len;
-            buf.resize(cap, 0);
-            code = (invoke_fn)(
-                name.as_ptr(),
-                name.len(),
-                args_str.as_ptr(),
-                args_str.len(),
-                grants_str.as_ptr(),
-                grants_str.len(),
-                buf.as_mut_ptr(),
-                cap,
-                &mut out_len,
-            );
+        if code == SdResult::BufferSmall as u32 || out_len > cap {
+            return Err(crate::types::McpToolError::public(
+                "Host mod-tool response exceeded its limit; the operation may have executed. Inspect state before retrying",
+            ));
         }
         let actual_len = out_len.min(buf.len());
         if code != SdResult::Ok as u32 {
@@ -228,4 +247,72 @@ pub(crate) fn host_external_tools_bridge(
         list_tools,
         invoke_tool,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static EVAL_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static INVOKE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static STATUS: AtomicUsize = AtomicUsize::new(SdResult::BufferSmall as usize);
+
+    extern "C" fn eval(_: *const u8, _: usize, _: *const u8, _: usize, _: *mut u8, cap: usize, out: *mut usize, _: u32) -> u32 {
+        EVAL_CALLS.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: The bridge supplies a valid pointer to the output length for this call.
+        unsafe { *out = if STATUS.load(Ordering::SeqCst) == SdResult::Deadline as usize { 0 } else { cap + 1 }; }
+        STATUS.load(Ordering::SeqCst) as u32
+    }
+    extern "C" fn log(_: u32, _: *const u8, _: usize, _: *const u8, _: usize) -> u32 { SdResult::Ok as u32 }
+    extern "C" fn list(_: *mut u8, _: usize, _: *mut usize) -> u32 { SdResult::Ok as u32 }
+    extern "C" fn unavailable_control(_: *const u8, _: usize, _: u32, _: *mut u8, _: usize, _: *mut usize) -> u32 { SdResult::CapabilityUnavailable as u32 }
+    extern "C" fn unavailable_snapshot(_: *mut u8, _: usize, _: *mut usize) -> u32 { SdResult::CapabilityUnavailable as u32 }
+    extern "C" fn invoke(_: *const u8, _: usize, _: *const u8, _: usize, _: *const u8, _: usize, _: *mut u8, cap: usize, out: *mut usize) -> u32 {
+        INVOKE_CALLS.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: The bridge supplies a valid pointer to the output length for this call.
+        unsafe { *out = cap + 1; }
+        STATUS.load(Ordering::SeqCst) as u32
+    }
+
+    /// Oversized responses must not repeat host calls that may mutate game state.
+    #[test]
+    fn oversized_results_do_not_reexecute_host_operations() {
+        static API: SdSemanticHostApiV2 = SdSemanticHostApiV2 {
+            size: size_of::<SdSemanticHostApiV2>() as u32,
+            version: 3,
+            eval_ui_js: eval,
+            log_message: log,
+            list_mod_tools: list,
+            invoke_mod_tool: invoke,
+            set_mod_enabled: Some(unavailable_control),
+            runtime_snapshot: Some(unavailable_snapshot),
+        };
+        HOST_SEMANTIC_API_PTR.store(&API as *const _ as usize, Ordering::Release);
+        assert!(host_mod_control_bridge().is_none());
+        assert!(host_runtime_snapshot_bridge().is_none());
+        let eval_bridge = host_eval_ui_js_bridge().unwrap();
+        let tools_bridge = host_external_tools_bridge(None).unwrap();
+        assert!(eval_bridge("script", "{}", 1).unwrap_err().contains("may have executed"));
+        assert!((tools_bridge.invoke_tool)("tool", &serde_json::json!({}), &[]).is_err());
+        assert_eq!(EVAL_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(INVOKE_CALLS.load(Ordering::SeqCst), 1);
+        STATUS.store(SdResult::Ok as usize, Ordering::SeqCst);
+        assert!(eval_bridge("script", "{}", 1).is_err());
+        assert!((tools_bridge.invoke_tool)("tool", &serde_json::json!({}), &[]).is_err());
+        assert_eq!(EVAL_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(INVOKE_CALLS.load(Ordering::SeqCst), 2);
+        STATUS.store(SdResult::Deadline as usize, Ordering::SeqCst);
+        assert!(eval_bridge("script", "{}", 1).unwrap_err().contains("may still execute"));
+        assert_eq!(EVAL_CALLS.load(Ordering::SeqCst), 3);
+        static NULL_API: SdSemanticHostApiV2 = SdSemanticHostApiV2 {
+            size: size_of::<SdSemanticHostApiV2>() as u32, version: 4,
+            eval_ui_js: eval, log_message: log, list_mod_tools: list, invoke_mod_tool: invoke,
+            set_mod_enabled: None, runtime_snapshot: None,
+        };
+        HOST_SEMANTIC_API_PTR.store(&NULL_API as *const _ as usize, Ordering::Release);
+        assert!(host_mod_control_bridge().is_none());
+        assert!(host_runtime_snapshot_bridge().is_none());
+        HOST_SEMANTIC_API_PTR.store(0, Ordering::Release);
+    }
 }
