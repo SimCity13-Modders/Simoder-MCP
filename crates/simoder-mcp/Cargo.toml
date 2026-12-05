@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 base64.workspace = true
 hex.workspace = true
+goblin.workspace = true
 parking_lot.workspace = true
 png.workspace = true
 serde.workspace = true

@@ -141,11 +141,26 @@
             return value;
         };
 
+        /** @summary Read retail UI mode flags conservatively; reject missing, invalid or conflicting values. */
+        var offlineMode = function () {
+            var owners = [game.gGlobalUIHandler, game.cLauncher3D];
+            var mode = null;
+            for (var i = 0; i < owners.length; i++) {
+                if (!owners[i] || owners[i].mOfflineMode === undefined || owners[i].mOfflineMode === null) { continue; }
+                var value = owners[i].mOfflineMode;
+                if (value !== 0 && value !== 1) { return null; }
+                if (mode !== null && mode !== value) { return null; }
+                mode = value;
+            }
+            return mode === null ? null : mode === 1;
+        };
+
         /** @summary Read current readiness and authoritative loaded-city identities independently. */
         var observe = function () {
             if (game.gUpdater && typeof client.RequestUpdaterData === "function") {
                 return {
                     phase: "updater",
+                    offlineMode: offlineMode(),
                     updaterState: game.gUpdater.mCurrentState,
                     nativeUpdaterState: client.RequestUpdaterData(252943297),
                     blocked: !!(
@@ -157,19 +172,21 @@
                 };
             }
             if (game.gCurtainUIHandler && game.gCurtainUIHandler.mMoviePlaying === true) {
-                return { phase: "intro", loadingFinalized: false, introPlaying: true };
+                return { phase: "intro", loadingFinalized: false, introPlaying: true, offlineMode: offlineMode() };
             }
             var finalized = data("isLoadingFinalized");
             if (!finalized) {
                 return {
                     phase: game.cLauncher3D && game.cLauncher3D.mPreloadDone === true ? "main_menu" : "loading",
-                    loadingFinalized: false
+                    loadingFinalized: false,
+                    offlineMode: offlineMode()
                 };
             }
             var cityId = String(data("activeBoxId"));
             return {
                 phase: cityId !== "0" ? "city" : "main_menu",
                 loadingFinalized: !!finalized,
+                offlineMode: offlineMode(),
                 cityId: cityId,
                 cityUid: String(data("ActiveCityUID")),
                 regionId: String(data("RegionID"))
@@ -205,13 +222,23 @@
         /** @summary Enumerate canonical `slot,stamp` unit keys inside `units`. */
         var listUnitRefs = function () {
             var rawUnits = data("units");
-            var refs = Object.keys(rawUnits).filter(function (value) {
+            if (!rawUnits || typeof rawUnits !== "object" || Object.prototype.toString.call(rawUnits) === "[object Array]") {
+                throw new Error("Unit listing is not a keyed object.");
+            }
+            var unitKeys = Object.keys(rawUnits);
+            /** @summary Retail includes the invalid native reference as a null sentinel, not a world unit. */
+            if (Object.prototype.hasOwnProperty.call(rawUnits, "-1,4294967295") && rawUnits["-1,4294967295"] === null) {
+                unitKeys = unitKeys.filter(function (value) { return value !== "-1,4294967295"; });
+            }
+            var refs = unitKeys.filter(function (value) {
                 if (!/^(0|[1-9][0-9]{0,9}),(0|[1-9][0-9]{0,9})$/.test(value)) {
                     return false;
                 }
                 var pair = value.split(",");
                 return Number(pair[0]) <= 2147483647 && Number(pair[1]) <= 4294967295;
             });
+            if (refs.length !== unitKeys.length) throw new Error("Unit listing contains unrecognized keys; snapshot is incomplete.");
+            if (refs.length > 100000) throw new Error("Unit listing exceeds the 100000 reference limit.");
             refs.sort();
             return refs;
         };
@@ -405,12 +432,26 @@
             break;
 
         case "load-city":
+            if (offlineMode() !== true) {
+                throw new Error("City loading requires a confirmed offline session.");
+            }
             var selected = box(packet.regionId, packet.cityId);
             if (selected.city.isClaimed !== true && selected.city.isClaimed !== "true") {
                 throw new Error("The requested city is not claimed.");
             }
+            if (packet.argument !== null && packet.argument !== undefined) {
+                if (id(selected.city.uid) !== id(packet.argument)) {
+                    throw new Error("City UID changed since target resolution; no load was dispatched.");
+                }
+                if (observe().phase !== "main_menu") {
+                    throw new Error("Starting another city requires the main menu; no load was dispatched.");
+                }
+            }
             if (typeof client.PostGameCommand !== "function") {
                 throw new Error("Game command bindings are not ready.");
+            }
+            if (offlineMode() !== true) {
+                throw new Error("Offline session is no longer confirmed; no load was dispatched.");
             }
             client.PostGameCommand("loadGame/" + id(packet.cityId));
             result = {
@@ -609,9 +650,62 @@
             };
             break;
 
-        case "zone-lots":
-            requireActiveCity();
+        case "bridge-telemetry":
+            var bridgeHost = window.__simoderUiHost;
+            var capture = bridgeHost && bridgeHost.bridgeCapture;
+            if (!capture || capture.version !== 1 || !capture.counts || !capture.records || !capture.hooks) {
+                throw new Error("The active Base UI does not provide bridge telemetry version 1.");
+            }
+            var filter = packet.channel === null || packet.channel === undefined ? null : String(packet.channel);
+            if (filter !== null && !Object.prototype.hasOwnProperty.call(capture.counts, filter)) {
+                throw new Error("Unknown bridge telemetry channel.");
+            }
+            var telemetryRecords = [];
+            for (var ti = 0; ti < capture.records.length; ti++) {
+                var entry = capture.records[ti];
+                if (!filter || entry.channel === filter) telemetryRecords.push(entry);
+            }
+            var totalObserved = 0, totalRetained = 0, totalDropped = 0, channelNames = [];
+            for (var channelName in capture.counts) {
+                if (Object.prototype.hasOwnProperty.call(capture.counts, channelName)) {
+                    channelNames.push(channelName);
+                    totalObserved += capture.counts[channelName].observed;
+                    totalRetained += capture.counts[channelName].retained;
+                    totalDropped += capture.counts[channelName].dropped;
+                }
+            }
+            var clock = capture.clock || {};
+            var now = Date.now();
+            var currentFresh = typeof clock.clockObservedAt === "number" && now >= clock.clockObservedAt && now - clock.clockObservedAt <= 5000;
+            var speedFresh = typeof clock.speedObservedAt === "number" && now >= clock.speedObservedAt && now - clock.speedObservedAt <= 5000;
+            var advancing = null;
+            if (currentFresh && typeof clock.previousClockSeconds === "number" && typeof clock.previousClockObservedAt === "number" &&
+                now >= clock.previousClockObservedAt && now - clock.previousClockObservedAt <= 5000) {
+                if (clock.gameClockSeconds !== clock.previousClockSeconds) advancing = true;
+                else if (clock.clockObservedAt - clock.previousClockObservedAt >= 3000) advancing = false;
+            }
+            var paused = speedFresh ? clock.paused : null;
+            if (paused === true && advancing === true) paused = null;
             result = {
+                schemaVersion: 1,
+                scope: "eawebkit-javascript-wrappers",
+                channelFilter: filter,
+                hooks: capture.hooks,
+                channels: channelNames,
+                captureQuality: { reported: totalObserved, observed: totalObserved, retained: totalRetained, dropped: totalDropped,
+                    incompleteRequests: capture.pendingQueries, channels: capture.counts },
+                bridgeTime: { gameClockSeconds: currentFresh ? clock.gameClockSeconds : null,
+                    gameClockSource: currentFresh ? "ui_bridge.periodTimes/0" : null, advancing: advancing, paused: paused,
+                    clockObservedAt: clock.clockObservedAt || null, speedObservedAt: clock.speedObservedAt || null },
+                records: telemetryRecords,
+                limitations: ["Only calls through successfully wrapped JavaScript bindings are observed.", "A returned call may contain an application-level error; records do not include arguments or response payloads."]
+            };
+            break;
+
+        case "zone-lots":
+            var zoneCity = requireActiveCity();
+            result = {
+                regionId: zoneCity.regionId, cityId: zoneCity.cityId, cityUid: zoneCity.cityUid,
                 residential: tryData("tools/" + String(fnv1Lower("LotZoneResidential")) + "/toolZoneLots"),
                 commercial: tryData("tools/" + String(fnv1Lower("LotZoneCommercial")) + "/toolZoneLots"),
                 industrial: tryData("tools/" + String(fnv1Lower("LotZoneIndustrial")) + "/toolZoneLots")

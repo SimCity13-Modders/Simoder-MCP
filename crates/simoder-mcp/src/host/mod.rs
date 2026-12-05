@@ -5,6 +5,7 @@
 
 pub mod backend;
 pub mod live;
+mod code_export;
 mod live_builder;
 mod live_session;
 mod live_util;
@@ -197,8 +198,9 @@ pub trait HostDispatchProvider: Send + Sync {
         ui_category: Option<u32>,
     ) -> Result<JsonValue, McpToolError>;
 
-    /// `Simoder-OpenSCP` extension: query 14-channel Backend <-> Frontend (`EAWebKit`) bridge telemetry,
-    /// `BridgeTime` simulation clock/pause state, and `CaptureQualityReport`.
+    /// @summary Query bounded EAWebKit JavaScript bridge observations, hook coverage and clock data.
+    /// @param channel Optional exact channel filter.
+    /// @return Live observation or a failure when the active UI cannot provide it.
     fn get_bridge_telemetry(&self, channel: Option<&str>) -> Result<JsonValue, McpToolError>;
 
     /// `Simoder-OpenSCP` extension: inspect retail `SLDelta` v4 container records and `cEcoGame` rule telemetry.

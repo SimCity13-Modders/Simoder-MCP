@@ -46,7 +46,7 @@ impl BuiltinToolId {
                 ToolAnnotations::mutating(false, false),
             ),
             Self::SimCityCaptureWindow => (
-                "Capture an allowlisted EA or SimCity window. Returns a native PNG image block plus capture_id, geometry, and accessible controls; use the image and capture_id before clicking.",
+                "Capture an allowlisted EA or SimCity window. If foreground screen capture is needed, visible overlapping content can appear in the image. Returns PNG, capture_id, geometry, and accessible controls; use the image and capture_id before clicking.",
                 json!({"type": "object", "properties": {"target": {"type": "string", "default": "auto"}}}),
                 ToolAnnotations::read_only(true),
             ),
@@ -93,7 +93,7 @@ impl BuiltinToolId {
             ),
             Self::SimCityEnterGame => (
                 "Enter the game using its native RequestUpdaterData UPDATE_COMPLETE command and wait for menu/city readiness.",
-                json!({"type": "object", "properties": {"timeoutSeconds": {"type": "integer", "default": 60}}}),
+                json!({"type": "object", "properties": {"timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 300, "default": 60}}}),
                 ToolAnnotations::mutating(true, false),
             ),
             Self::SimCityGetBuildTools => (
@@ -148,7 +148,7 @@ impl BuiltinToolId {
             ),
             Self::SimCityLoadCity => (
                 "Load a claimed Sandbox city using native loadGame and await isLoadingFinalized plus matching activeBoxId, ActiveCityUID and RegionID.",
-                json!({"type": "object", "properties": {"regionId": {"type": "integer"}, "cityId": {"type": "integer"}, "timeoutSeconds": {"type": "integer", "default": 90}}, "required": ["regionId", "cityId"]}),
+                json!({"type": "object", "properties": {"regionId": {"type": "integer"}, "cityId": {"type": "integer"}, "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 300, "default": 90}}, "required": ["regionId", "cityId"]}),
                 ToolAnnotations::mutating(false, false),
             ),
             Self::SimCityMoveCamera => (
@@ -182,7 +182,7 @@ impl BuiltinToolId {
                 ToolAnnotations::mutating(true, false),
             ),
             Self::SimCityStartSession => (
-                "Start through EA App or observe the running game. mode is Continue, or Play with exact visible regionName and cityName.",
+                "Resolve Continue or Play to an exact claimed Sandbox city. An already-loaded target is confirmed; loading a different city is unavailable until SinglePlayer state can be verified.",
                 json!({"type": "object", "properties": {"mode": {"type": "string", "enum": ["Continue", "Play"]}, "regionName": {"type": ["string", "null"], "default": null}, "cityName": {"type": ["string", "null"], "default": null}}, "required": ["mode"]}),
                 ToolAnnotations::mutating(false, false),
             ),
@@ -202,7 +202,7 @@ impl BuiltinToolId {
                 ToolAnnotations::mutating(false, false),
             ),
             Self::SimoderGetBridgeTelemetry => (
-                "Inspect the 14-channel Backend <-> Frontend EAWebKit bridge observer, BridgeTime simulation clock/pause state, and CaptureQualityReport (OpenSCP).",
+                "Inspect bounded EAWebKit JavaScript bridge observations, available hook coverage, capture quality, and observed clock/pause state.",
                 json!({"type": "object", "properties": {"channel": {"type": ["string", "null"], "default": null}}}),
                 ToolAnnotations::read_only(true),
             ),
@@ -252,7 +252,7 @@ impl BuiltinToolId {
                 ToolAnnotations::mutating(false, false),
             ),
             Self::SimoderUnlockDebugTools => (
-                "Build the in-place 4-byte DBPF property patch overlay unlocking SimCity's three retail development tools (0x53B77423, 0xA2AA4268, 0xB65E1F2E) via OpenSCP sc-properties::debug_tools.",
+                "Request an overlay for three retail development-tool menu properties. The host builds and mounts the patches in RAM and reports whether the tools became selectable; property patches alone do not prove executable tool implementations exist. A category or uiCategory of 0 (or null) selects the retail default.",
                 json!({"type": "object", "properties": {"category": {"type": ["integer", "null"], "default": null}, "uiCategory": {"type": ["integer", "null"], "default": null}}}),
                 ToolAnnotations::mutating(true, false),
             ),

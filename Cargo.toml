@@ -16,6 +16,7 @@ serde_json = "1"
 serde_with = { version = "3", default-features = false, features = ["macros", "std"] }
 sha2 = "0.10"
 hex = "0.4"
+goblin = { version = "0.9", default-features = false, features = ["pe32", "std", "alloc"] }
 png = "0.18"
 base64 = "0.23"
 strum = { version = "0.27", features = ["derive"] }

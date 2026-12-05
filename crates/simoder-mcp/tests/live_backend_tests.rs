@@ -22,8 +22,61 @@ fn unavailable_live_operations_fail_closed() {
     assert!(backend.export_game_code().is_err());
     assert!(backend.unlock_debug_tools(None, None).is_err());
     assert!(backend.get_bridge_telemetry(None).is_err());
+    assert!(backend.start_session(simoder_mcp::LaunchMode::Continue, None, None).is_err());
+    assert!(backend.start_session(simoder_mcp::LaunchMode::Play, Some("region"), Some("city")).is_err());
     assert_eq!(backend.get_capabilities()["result"]["loaderControlReady"], false);
+    assert_eq!(backend.get_capabilities()["result"]["gameCodeExportConfigured"], false);
     assert_eq!(backend.get_capabilities()["result"]["openScpExtensions"], json!(["simoder_inspect_sldelta"]));
+}
+
+/// @summary Recognize an already-loaded exact target without dispatching a game mutation.
+#[test]
+fn start_session_confirms_only_an_exact_already_loaded_target() {
+    let bridge: UiJsEvalFn = Arc::new(|_, packet, _| {
+        let packet: JsonValue = serde_json::from_str(packet).unwrap();
+        let result = match packet["op"].as_str().unwrap() {
+            "regions" => json!({"regions":[{"id":6,"name":"Test","sandbox":true,"boxes":[{"id":34,"uid":1026,"name":"City","isClaimed":true}]}]}),
+            "observe" => json!({"phase":"city","loadingFinalized":true,"regionId":"6","cityId":"34","cityUid":"1026"}),
+            "eval-ui-bridge" => json!({"response":{"id":34,"uid":1026}}),
+            operation => panic!("unexpected mutation: {operation}"),
+        };
+        Ok(json!({"ok":true,"result":result}).to_string())
+    });
+    let backend = LiveHostBackend::with_js_bridge(std::process::id(), None, Some(bridge));
+    let play = backend.start_session(simoder_mcp::LaunchMode::Play, Some("Test"), Some("City")).unwrap();
+    assert_eq!(play["result"]["alreadyActive"], true);
+    assert!(backend.start_session(simoder_mcp::LaunchMode::Continue, None, None).is_ok());
+    assert!(backend.start_session(simoder_mcp::LaunchMode::Play, Some("Test"), Some("Wrong")).is_err());
+
+    let other_bridge: UiJsEvalFn = Arc::new(|_, packet, _| {
+        let packet: JsonValue = serde_json::from_str(packet).unwrap();
+        let result = match packet["op"].as_str().unwrap() {
+            "regions" => json!({"regions":[{"id":6,"name":"Test","sandbox":true,"boxes":[{"id":34,"uid":1026,"name":"City","isClaimed":true}]}]}),
+            "observe" => json!({"phase":"city","loadingFinalized":true,"regionId":"6","cityId":"34","cityUid":"999"}),
+            operation => panic!("unexpected mutation: {operation}"),
+        };
+        Ok(json!({"ok":true,"result":result}).to_string())
+    });
+    let other = LiveHostBackend::with_js_bridge(std::process::id(), None, Some(other_bridge));
+    assert!(other.start_session(simoder_mcp::LaunchMode::Play, Some("Test"), Some("City")).is_err());
+}
+
+/// @summary Live telemetry forwards the filter and returns the owning UI host's observation.
+#[test]
+fn live_bridge_telemetry_uses_ui_bridge_without_fixture_data() {
+    let bridge: UiJsEvalFn = Arc::new(|_, packet, _| {
+        let packet: JsonValue = serde_json::from_str(packet).unwrap();
+        assert_eq!(packet["op"], "bridge-telemetry");
+        assert_eq!(packet["channel"], "query");
+        Ok(json!({"ok": true, "result": {
+            "scope": "eawebkit-javascript-wrappers", "channelFilter": "query",
+            "records": [{"channel": "query", "operation": "RegionID"}]
+        }}).to_string())
+    });
+    let backend = LiveHostBackend::with_js_bridge(std::process::id(), None, Some(bridge));
+    let actual = backend.get_bridge_telemetry(Some("query")).unwrap();
+    assert_eq!(actual["result"]["scope"], "eawebkit-javascript-wrappers");
+    assert_eq!(actual["result"]["records"][0]["operation"], "RegionID");
 }
 
 #[test]

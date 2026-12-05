@@ -12,7 +12,7 @@ use serde_json::{Value as JsonValue, json};
 use super::live::{LiveHostBackend, ROUTER_TIMEOUT_MS};
 use super::live_session::eval_router_op;
 #[cfg(windows)]
-use super::live_session::extract_unit_ref_set;
+use super::live_session::{extract_unit_ref_set, same_city_snapshot};
 use crate::types::{McpToolError, RoadDrawType, ZoneType};
 
 impl LiveHostBackend {
@@ -93,7 +93,10 @@ impl LiveHostBackend {
                 json!({ "op": "unit-snapshot" }),
                 ROUTER_TIMEOUT_MS,
             )?;
-            let before_refs = extract_unit_ref_set(&before_snap);
+            let before_refs = extract_unit_ref_set(&before_snap)?;
+            if !same_city_snapshot(&before_snap, &before_snap) {
+                return Err(McpToolError::public("unit snapshot has no complete city identity"));
+            }
 
             let select_res = eval_router_op(
                 self.js_bridge.as_ref(),
@@ -124,14 +127,21 @@ impl LiveHostBackend {
                 self.js_bridge.as_ref(),
                 json!({ "op": "unit-snapshot" }),
                 ROUTER_TIMEOUT_MS,
-            )?;
-            let after_refs = extract_unit_ref_set(&after_snap);
+            ).map_err(|_| McpToolError::public("road input was dispatched, but the follow-up observation failed; outcome is unknown"))?;
+            let after_refs = extract_unit_ref_set(&after_snap)
+                .map_err(|_| McpToolError::public("road input was dispatched, but the follow-up snapshot was incomplete; outcome is unknown"))?;
+            if !same_city_snapshot(&before_snap, &after_snap) {
+                return Err(McpToolError::public("road input was dispatched, but the active city changed; outcome is unknown"));
+            }
             let added: Vec<String> = after_refs.difference(&before_refs).cloned().collect();
             let draw_str: &'static str = draw_type.into();
 
             Ok(json!({
                 "result": {
-                    "completed": true,
+                    "completed": null,
+                    "actionDispatched": true,
+                    "effectVerified": false,
+                    "note": "The input was dispatched; a change in unit references alone cannot establish that the requested road was built.",
                     "drawType": draw_str,
                     "tool": select_res,
                     "dragPixels": { "start": [sx, sy], "end": [ex, ey] },
@@ -169,6 +179,9 @@ impl LiveHostBackend {
                 json!({ "op": "zone-lots" }),
                 ROUTER_TIMEOUT_MS,
             )?;
+            if !same_city_snapshot(&before_lots, &before_lots) {
+                return Err(McpToolError::public("zone observation has no complete city identity"));
+            }
             let zone_str: &'static str = zone_type.into();
             let select_res = eval_router_op(
                 self.js_bridge.as_ref(),
@@ -198,11 +211,17 @@ impl LiveHostBackend {
                 self.js_bridge.as_ref(),
                 json!({ "op": "zone-lots" }),
                 ROUTER_TIMEOUT_MS,
-            )?;
+            ).map_err(|_| McpToolError::public("zoning input was dispatched, but the follow-up observation failed; outcome is unknown"))?;
+            if !same_city_snapshot(&before_lots, &after_lots) {
+                return Err(McpToolError::public("zoning input was dispatched, but the active city changed; outcome is unknown"));
+            }
 
             Ok(json!({
                 "result": {
-                    "completed": true,
+                    "completed": null,
+                    "actionDispatched": true,
+                    "effectVerified": false,
+                    "note": "The input was dispatched; the sampled zone-lot values do not establish that the requested zoning was applied.",
                     "zoneType": zone_str,
                     "tool": select_res,
                     "dragPixels": { "start": [sx, sy], "end": [ex, ey] },
@@ -235,7 +254,10 @@ impl LiveHostBackend {
                 json!({ "op": "unit-snapshot" }),
                 ROUTER_TIMEOUT_MS,
             )?;
-            let before_refs = extract_unit_ref_set(&before_snap);
+            let before_refs = extract_unit_ref_set(&before_snap)?;
+            if !same_city_snapshot(&before_snap, &before_snap) {
+                return Err(McpToolError::public("unit snapshot has no complete city identity"));
+            }
 
             let select_res = eval_router_op(
                 self.js_bridge.as_ref(),
@@ -273,13 +295,20 @@ impl LiveHostBackend {
                 self.js_bridge.as_ref(),
                 json!({ "op": "unit-snapshot" }),
                 ROUTER_TIMEOUT_MS,
-            )?;
-            let after_refs = extract_unit_ref_set(&after_snap);
+            ).map_err(|_| McpToolError::public("building input was dispatched, but the follow-up observation failed; outcome is unknown"))?;
+            let after_refs = extract_unit_ref_set(&after_snap)
+                .map_err(|_| McpToolError::public("building input was dispatched, but the follow-up snapshot was incomplete; outcome is unknown"))?;
+            if !same_city_snapshot(&before_snap, &after_snap) {
+                return Err(McpToolError::public("building input was dispatched, but the active city changed; outcome is unknown"));
+            }
             let added: Vec<String> = after_refs.difference(&before_refs).cloned().collect();
 
             Ok(json!({
                 "result": {
-                    "completed": true,
+                    "completed": null,
+                    "actionDispatched": true,
+                    "effectVerified": false,
+                    "note": "The input was dispatched; a change in unit references alone cannot establish that the requested building was placed.",
                     "toolId": tool_id,
                     "tool": select_res,
                     "rotateSteps": rotate_steps,

@@ -50,6 +50,42 @@ pub(crate) fn host_runtime_snapshot_bridge() -> Option<crate::host::live::Runtim
     }))
 }
 
+/// Negotiate the host's v5 debug-tool overlay installation callback.
+pub(crate) fn host_debug_tool_overlay_bridge() -> Option<crate::host::live::DebugToolOverlayFn> {
+    let raw = HOST_SEMANTIC_API_PTR.load(Ordering::Acquire);
+    if raw == 0 { return None; }
+    // SAFETY: The admitted host keeps the table alive for the module lifetime.
+    let header = unsafe { *(raw as *const SdHeader) };
+    let minimum = std::mem::offset_of!(SdSemanticHostApiV2, install_debug_tool_overlay) + size_of::<usize>();
+    if header.version < 5 || (header.size as usize) < minimum { return None; }
+    // SAFETY: Version and size establish that this appended field is present.
+    let callback = unsafe {
+        std::ptr::addr_of!((*(raw as *const SdSemanticHostApiV2)).install_debug_tool_overlay).read()
+    }?;
+    Some(Arc::new(move |category, ui_category| {
+        let mut output = vec![0u8; 4096];
+        let mut length = 0;
+        let result = callback(
+            category.unwrap_or(0),
+            ui_category.unwrap_or(0),
+            output.as_mut_ptr(),
+            output.len(),
+            &mut length,
+        );
+        let detail = String::from_utf8_lossy(&output[..length.min(output.len())]);
+        if result != SdResult::Ok as u32 {
+            return Err(if detail.trim().is_empty() {
+                format!("host debug-tool overlay failed (code {result})")
+            } else {
+                detail.into_owned()
+            });
+        }
+        serde_json::from_str(&detail).map_err(|error| {
+            format!("host debug-tool overlay returned invalid JSON ({error})")
+        })
+    }))
+}
+
 fn emit_bridge_warn(log_fn: &Option<crate::host::HostLogFn>, message: &str) {
     if let Some(log) = log_fn {
         log("warn", "simoder-mcp.abi", message);
@@ -287,10 +323,12 @@ mod tests {
             invoke_mod_tool: invoke,
             set_mod_enabled: Some(unavailable_control),
             runtime_snapshot: Some(unavailable_snapshot),
+            install_debug_tool_overlay: None,
         };
         HOST_SEMANTIC_API_PTR.store(&API as *const _ as usize, Ordering::Release);
         assert!(host_mod_control_bridge().is_none());
         assert!(host_runtime_snapshot_bridge().is_none());
+        assert!(host_debug_tool_overlay_bridge().is_none());
         let eval_bridge = host_eval_ui_js_bridge().unwrap();
         let tools_bridge = host_external_tools_bridge(None).unwrap();
         assert!(eval_bridge("script", "{}", 1).unwrap_err().contains("may have executed"));
@@ -309,10 +347,12 @@ mod tests {
             size: size_of::<SdSemanticHostApiV2>() as u32, version: 4,
             eval_ui_js: eval, log_message: log, list_mod_tools: list, invoke_mod_tool: invoke,
             set_mod_enabled: None, runtime_snapshot: None,
+            install_debug_tool_overlay: None,
         };
         HOST_SEMANTIC_API_PTR.store(&NULL_API as *const _ as usize, Ordering::Release);
         assert!(host_mod_control_bridge().is_none());
         assert!(host_runtime_snapshot_bridge().is_none());
+        assert!(host_debug_tool_overlay_bridge().is_none());
         HOST_SEMANTIC_API_PTR.store(0, Ordering::Release);
     }
 }

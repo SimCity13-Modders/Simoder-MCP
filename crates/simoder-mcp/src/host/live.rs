@@ -18,7 +18,7 @@ use serde_json::{Value as JsonValue, json};
 use sha2::{Digest, Sha256};
 
 use super::live_session::{
-    eval_router_op, execute_native_session, map_native_phase_to_stage,
+    eval_router_op, execute_native_session, map_native_phase_to_stage, resolve_session_target,
 };
 use super::live_util::{format_utc_now, parse_hex_address, scan_mod_summaries};
 use super::{
@@ -27,7 +27,7 @@ use super::{
 };
 use crate::config::{DEFAULT_LOG_TAIL_LINES, MAX_LOG_TAIL_LINES, MAX_MEMORY_READ_BYTES};
 use crate::types::{
-    AllowedKey, LaunchMode, McpToolError, NativeSessionRequest, RoadDrawType, StartupStage,
+    AllowedKey, LaunchMode, McpToolError, NativeSessionOperation, NativeSessionRequest, RoadDrawType, StartupStage,
     ZoneType,
 };
 
@@ -36,6 +36,9 @@ const CAPTURE_FRESHNESS_LIMIT: Duration = Duration::from_secs(30);
 pub(crate) type ModControlFn = Arc<dyn Fn(&str, bool) -> Result<(), String> + Send + Sync>;
 /// Read the loader's current mod snapshot.
 pub(crate) type RuntimeSnapshotFn = Arc<dyn Fn() -> Result<JsonValue, String> + Send + Sync>;
+/// Install the retail debug-tool overlay through the host's v5 capability (`ABI v5`).
+pub(crate) type DebugToolOverlayFn =
+    Arc<dyn Fn(Option<u32>, Option<u32>) -> Result<JsonValue, String> + Send + Sync>;
 pub(super) const ROUTER_TIMEOUT_MS: u32 = 8_000;
 
 struct CachedCapture {
@@ -56,6 +59,7 @@ pub struct LiveHostBackend {
     external_tools: Option<HostExternalToolsBridge>,
     mod_control: Option<ModControlFn>,
     runtime_snapshot: Option<RuntimeSnapshotFn>,
+    debug_tool_overlay: Option<DebugToolOverlayFn>,
     fallback: StandardHostBackend,
     pub(super) session_mutex: Mutex<()>,
     capture_seq: AtomicU64,
@@ -82,6 +86,7 @@ impl LiveHostBackend {
             external_tools: None,
             mod_control: None,
             runtime_snapshot: None,
+            debug_tool_overlay: None,
             fallback: StandardHostBackend::new(game_pid),
             session_mutex: Mutex::new(()),
             capture_seq: AtomicU64::new(1),
@@ -98,6 +103,12 @@ impl LiveHostBackend {
     /// Attach the negotiated loader snapshot callback.
     pub(crate) fn with_runtime_snapshot(mut self, snapshot: Option<RuntimeSnapshotFn>) -> Self {
         self.runtime_snapshot = snapshot;
+        self
+    }
+
+    /// Attach the negotiated v5 debug-tool overlay installation callback.
+    pub(crate) fn with_debug_tool_overlay(mut self, overlay: Option<DebugToolOverlayFn>) -> Self {
+        self.debug_tool_overlay = overlay;
         self
     }
 
@@ -248,9 +259,15 @@ impl HostDispatchProvider for LiveHostBackend {
     }
 
     fn export_game_code(&self) -> Result<JsonValue, McpToolError> {
-        Err(McpToolError::public(
-            "Live game-code export is unavailable: no host capture capability is connected",
-        ))
+        #[cfg(windows)]
+        {
+            let root = self.game_root.as_deref().ok_or_else(|| McpToolError::public("game root unavailable for code export"))?;
+            super::code_export::export_game_code(self.game_pid, root).map_err(McpToolError::public)
+        }
+        #[cfg(not(windows))]
+        {
+            Err(McpToolError::public("live code export is only supported on Windows"))
+        }
     }
 
     fn log_event(&self, level: &str, source: &str, message: &str) {
@@ -292,17 +309,38 @@ impl HostDispatchProvider for LiveHostBackend {
         region_name: Option<&str>,
         city_name: Option<&str>,
     ) -> Result<JsonValue, McpToolError> {
-        let mut state = self.get_startup_state()?;
-        let mode_str: &'static str = mode.into();
-        state["target"]["mode"] = json!(mode_str.to_ascii_lowercase());
-        if let Some(region) = region_name {
-            state["target"]["regionName"] = json!(region);
+        let _guard = self.session_mutex.lock();
+        let regions = eval_router_op(self.js_bridge.as_ref(), json!({"op":"regions"}), ROUTER_TIMEOUT_MS)?;
+        let latest = if matches!(mode, LaunchMode::Continue) {
+            let result = eval_router_op(self.js_bridge.as_ref(), json!({"op":"eval-ui-bridge", "method":"RequestGameData", "verb":"LatestBox"}), ROUTER_TIMEOUT_MS)?;
+            Some(result.get("response").cloned().ok_or_else(|| McpToolError::public("Latest city response is incomplete"))?)
+        } else { None };
+        let target = resolve_session_target(&regions, latest.as_ref(), mode, region_name, city_name)?;
+        let observed = eval_router_op(self.js_bridge.as_ref(), json!({"op":"observe"}), ROUTER_TIMEOUT_MS)?;
+        if observed.get("loadingFinalized").and_then(JsonValue::as_bool) == Some(true)
+            && observed.get("regionId") == target.get("regionId")
+            && observed.get("cityId") == target.get("cityId")
+            && observed.get("cityUid") == target.get("cityUid") {
+            return Ok(json!({"result":{"completed":true,"alreadyActive":true,"target":target,"observation":observed}}));
         }
-        if let Some(city) = city_name {
-            state["target"]["cityName"] = json!(city);
+        if observed.get("phase").and_then(JsonValue::as_str) != Some("main_menu")
+            || observed.get("offlineMode").and_then(JsonValue::as_bool) != Some(true) {
+            return Err(McpToolError::public("Starting a different city requires a confirmed offline main menu; no load was dispatched"));
         }
-        state["alreadyRunning"] = json!(true);
-        Ok(state)
+        let parse_target = |field: &str| -> Result<u32, McpToolError> {
+            target.get(field).and_then(JsonValue::as_str).and_then(|value| value.parse::<u32>().ok())
+                .ok_or_else(|| McpToolError::public("Resolved city identity is invalid"))
+        };
+        let request = NativeSessionRequest {
+            operation: NativeSessionOperation::LoadCity,
+            region_id: Some(parse_target("regionId")?),
+            city_id: Some(parse_target("cityId")?),
+            template_id: None,
+            name: None,
+            argument: Some(parse_target("cityUid")?.to_string()),
+            timeout_seconds: 90,
+        };
+        execute_native_session(self.js_bridge.as_ref(), self.game_pid, request, &format_utc_now)
     }
 
     fn get_startup_state(&self) -> Result<JsonValue, McpToolError> {
@@ -333,15 +371,9 @@ impl HostDispatchProvider for LiveHostBackend {
             .as_ref()
             .and_then(|_| eval_router_op(self.js_bridge.as_ref(), json!({"op": "observe"}), 2_000).ok());
 
-        let stage_enum = native_obs
-            .as_ref()
-            .and_then(map_native_phase_to_stage)
-            .unwrap_or(if projected_windows.is_empty() {
-                StartupStage::GameStarting
-            } else {
-                StartupStage::MainMenu
-            });
-        let stage_val = serde_json::to_value(stage_enum).unwrap_or_else(|_| json!("mainMenu"));
+        let observed_stage = native_obs.as_ref().and_then(map_native_phase_to_stage);
+        let stage_enum = observed_stage.unwrap_or(StartupStage::GameStarting);
+        let stage_val = serde_json::to_value(stage_enum).unwrap_or_else(|_| json!("gameStarting"));
 
         Ok(json!({
             "sessionId": format!("live-pid-{}", self.game_pid),
@@ -351,8 +383,8 @@ impl HostDispatchProvider for LiveHostBackend {
                 "gameRoot": self.game_root.as_ref().map(|p| p.display().to_string()),
             },
             "stage": stage_val,
-            "source": "nativeObservation",
-            "confidence": 1,
+            "source": if observed_stage.is_some() { "nativeObservation" } else { "processObservation" },
+            "confidence": if observed_stage.is_some() { 1.0 } else { 0.3 },
             "humanAction": null,
             "nativeObservation": native_obs,
             "updatedAtUtc": format_utc_now(),
@@ -537,6 +569,13 @@ impl HostDispatchProvider for LiveHostBackend {
         confidence: f64,
         note: Option<&str>,
     ) -> Result<JsonValue, McpToolError> {
+        {
+            let capture = self.last_capture.lock();
+            let current = capture.as_ref().ok_or_else(|| McpToolError::public("captureId unknown: capture a window before confirming a stage"))?;
+            if current.capture_id != capture_id || current.captured_at.elapsed() > CAPTURE_FRESHNESS_LIMIT {
+                return Err(McpToolError::public("captureId is stale or does not match the latest capture"));
+            }
+        }
         let mut state = self.get_startup_state()?;
         state["stage"] = serde_json::to_value(stage).unwrap_or_else(|_| json!("mainMenu"));
         state["source"] = json!("aiConfirmed");
@@ -555,8 +594,11 @@ impl HostDispatchProvider for LiveHostBackend {
         let expected_json = serde_json::to_value(stage).unwrap_or_else(|_| json!("mainMenu"));
         loop {
             let state = self.get_startup_state()?;
-            if state["stage"] == expected_json || Instant::now() >= deadline {
+            if state["stage"] == expected_json {
                 return Ok(state);
+            }
+            if Instant::now() >= deadline {
+                return Err(McpToolError::public(format!("Timed out waiting for stage {expected_json}; last observed stage: {}", state["stage"])));
             }
             thread::sleep(Duration::from_millis(250));
         }
@@ -693,6 +735,10 @@ impl HostDispatchProvider for LiveHostBackend {
         let mut caps = self.fallback.get_capabilities();
         caps["result"]["eawebkitSemanticBridgeReady"] = json!(self.js_bridge.is_some());
         caps["result"]["loaderControlReady"] = json!(self.mod_control.is_some());
+        caps["result"]["bridgeTelemetryTransportConfigured"] = json!(self.js_bridge.is_some());
+        caps["result"]["debugToolOverlayReady"] = json!(self.debug_tool_overlay.is_some());
+        caps["result"]["gameCodeExportConfigured"] = json!(cfg!(windows)
+            && self.game_pid == std::process::id() && self.game_root.is_some());
         caps["result"]["decoupledModToolsRegistered"] = json!(self.list_external_mod_tools().len());
         caps["result"]["openScpExtensions"] = if self.js_bridge.is_some() {
             json!(["simoder_inspect_sldelta", "simoder_eval_ui_bridge"])
@@ -708,14 +754,26 @@ impl HostDispatchProvider for LiveHostBackend {
 
     fn unlock_debug_tools(
         &self,
-        _category: Option<u32>,
-        _ui_category: Option<u32>,
+        category: Option<u32>,
+        ui_category: Option<u32>,
     ) -> Result<JsonValue, McpToolError> {
-        Err(McpToolError::public("Live debug-tool overlay installation is unavailable"))
+        let overlay = self.debug_tool_overlay.as_ref().ok_or_else(|| {
+            McpToolError::public(
+                "Live debug-tool overlay installation is unavailable: no host v5 overlay capability is connected",
+            )
+        })?;
+        let payload = overlay(category, ui_category).map_err(McpToolError::public)?;
+        Ok(json!({ "result": payload }))
     }
 
-    fn get_bridge_telemetry(&self, _channel: Option<&str>) -> Result<JsonValue, McpToolError> {
-        Err(McpToolError::public("Live bridge telemetry is unavailable"))
+    fn get_bridge_telemetry(&self, channel: Option<&str>) -> Result<JsonValue, McpToolError> {
+        let _guard = self.session_mutex.lock();
+        let result = eval_router_op(
+            self.js_bridge.as_ref(),
+            json!({ "op": "bridge-telemetry", "channel": channel }),
+            ROUTER_TIMEOUT_MS,
+        )?;
+        Ok(json!({ "result": result }))
     }
 
     fn inspect_sldelta(&self, payload_hex: &str) -> Result<JsonValue, McpToolError> {
@@ -872,5 +930,50 @@ mod loader_bridge_tests {
         let state = backend.get_runtime_state().unwrap();
         assert_eq!(state["result"]["fresh"], true);
         assert_eq!(state["result"]["snapshot"]["loaderState"]["authoringMods"][0]["modId"], "example.mod");
+    }
+
+    /// @summary Stage confirmation cannot claim an observation without a matching capture.
+    #[test]
+    fn stage_confirmation_requires_capture() {
+        let backend = LiveHostBackend::new(1, None);
+        assert!(backend.confirm_stage("missing", StartupStage::MainMenu, 1.0, None).is_err());
+    }
+
+    /// @summary A process or window alone cannot establish that the game reached its menu.
+    #[test]
+    fn startup_without_bridge_is_only_a_process_observation() {
+        let state = LiveHostBackend::new(std::process::id(), None).get_startup_state().unwrap();
+        assert_eq!(state["stage"], "gameStarting");
+        assert_eq!(state["source"], "processObservation");
+        assert_eq!(state["confidence"], 0.3);
+    }
+
+    /// @summary Waiting reports a timeout instead of claiming an unobserved stage.
+    #[test]
+    fn wait_for_stage_distinguishes_success_from_timeout() {
+        let backend = LiveHostBackend::new(std::process::id(), None);
+        assert!(backend.wait_for_stage(StartupStage::GameStarting, 1).is_ok());
+        assert!(backend.wait_for_stage(StartupStage::MainMenu, 1).is_err());
+    }
+
+    /// The v5 overlay bridge forwards the host payload and fails closed when no bridge is connected.
+    #[test]
+    fn debug_tool_overlay_uses_host_bridge_and_fails_closed_when_absent() {
+        let backend = LiveHostBackend::new(1, None);
+        assert!(backend.unlock_debug_tools(None, None).is_err());
+        let backend = LiveHostBackend::new(1, None).with_debug_tool_overlay(Some(Arc::new(
+            |category, ui_category| {
+                Ok(json!({
+                    "patches": [],
+                    "selectableVerified": false,
+                    "category": category,
+                    "uiCategory": ui_category
+                }))
+            },
+        )));
+        let result = backend.unlock_debug_tools(Some(7), Some(9)).unwrap();
+        assert_eq!(result["result"]["selectableVerified"], false);
+        assert_eq!(result["result"]["category"], 7);
+        assert_eq!(result["result"]["uiCategory"], 9);
     }
 }

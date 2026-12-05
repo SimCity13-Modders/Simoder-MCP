@@ -1,8 +1,8 @@
 # Game-owned memory analysis and REA
 
-> The current Rust native MCP backend does not implement `simoder_export_game_code`.
-> It returns an unavailable error. The export workflow and acceptance record below
-> describe a previous broker implementation, not the current native backend.
+> The Rust native MCP backend builds the analysis artifact inside the owning game
+> process. Runtime acceptance of this implementation is still required; the older
+> broker acceptance record below does not establish acceptance of this version.
 
 SimCity can run elevated after EA's UAC prompt. The DLL starts DevBridge and MCP
 inside its owned service job, inheriting the game's token. The external MCP
@@ -17,9 +17,13 @@ authenticated installed MCP service, which uses the game-owned broker.
 | `simoder_read_game_memory` | A complete 1–65536-byte read, hex bytes, SHA256, owning PID and observation time. |
 | `simoder_export_game_code` | PE analysis artifact, separate provenance file, disk/artifact digests and executable-section mappings. |
 
-These tools require a fresh, consistent, control-capable Loader snapshot for the
-broker's owning PID and the exact configured game executable in the same Windows
-session. They do not accept another PID, arbitrary output paths or memory writes.
+The export verifies that its PID is the current process, its executable is the
+game executable under the detected game root, and the enumerated module matches
+that executable. It checks mapped headers against disk and reads executable
+sections twice. It does not accept another PID, arbitrary output paths or memory writes.
+`gameCodeExportConfigured` in `simoder_get_capabilities` only reports that the
+Windows backend has an owning PID and a game root; it does not assert that the
+identity, directories, or capture will pass the checks performed on invocation.
 They do not require a foreground game window. Unreadable/partial ranges and
 process exit are errors, not successful reads padded with zeroes.
 
@@ -54,6 +58,12 @@ preserves existing evidence and gives each provenance record its own name. Code
 reads and artifact creation do not mutate the game. Scope interoperability to
 the tested REA/Ghidra import and explicit address/provenance workflow; do not
 claim equivalence to every REA runtime provider.
+
+Each successful capture creates a new `.exe` and `.json` pair in `simoder/logs`.
+The JSON is written after the artifact and identifies the original disk SHA-256,
+artifact SHA-256, PID, module base, image size and file/RVA section mappings.
+An incomplete or changing read fails without reporting success. This is a pair
+of complete observations rather than an atomic snapshot of all process memory.
 
 ## Verified integration
 

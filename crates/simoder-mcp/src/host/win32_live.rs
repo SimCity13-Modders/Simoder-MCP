@@ -216,6 +216,8 @@ unsafe extern "system" {
     fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
     fn GetClassNameW(hwnd: Hwnd, lp_class_name: *mut u16, n_max_count: i32) -> i32;
     fn GetForegroundWindow() -> Hwnd;
+    fn GetDC(hwnd: Hwnd) -> Hdc;
+    fn GetSystemMetrics(index: i32) -> i32;
     fn GetWindowDC(hwnd: Hwnd) -> Hdc;
     fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
     fn PrintWindow(hwnd: Hwnd, hdc_blt: Hdc, n_flags: u32) -> i32;
@@ -527,7 +529,25 @@ fn select_game_window_from(windows: Vec<LiveWindowInfo>, pid: u32) -> Result<Liv
 
 #[cfg(test)]
 mod game_window_selection_tests {
-    use super::{LiveWindowInfo, select_game_window_from};
+    use super::{LiveWindowInfo, capture_is_black, select_game_window_from};
+
+    /// @summary Alpha bytes alone cannot make an otherwise black capture usable.
+    #[test]
+    fn identifies_black_capture_by_color_channels() {
+        assert!(capture_is_black(&[0, 0, 0, 255, 0, 0, 0, 0]));
+        assert!(!capture_is_black(&[0, 0, 0, 255, 0, 1, 0, 0]));
+    }
+
+    /// @summary Capture an explicitly selected live game window for visual validation.
+    #[test]
+    #[ignore = "requires a running foreground game and explicit output path"]
+    fn captures_live_game_window() {
+        use base64::Engine;
+        let pid = std::env::var("SIMODER_CAPTURE_TEST_PID").unwrap().parse().unwrap();
+        let output = std::env::var_os("SIMODER_CAPTURE_TEST_OUTPUT").unwrap();
+        let (_, png) = super::capture_process_window_for_target(pid, "simcity").unwrap();
+        std::fs::write(output, base64::engine::general_purpose::STANDARD.decode(png).unwrap()).unwrap();
+    }
 
     /// Construct a window observation for safe target-selection tests.
     fn window(handle: usize, class_name: &str, foreground: bool) -> LiveWindowInfo {
@@ -677,7 +697,9 @@ pub fn send_client_click(
     let hwnd = win.handle as Hwnd;
     // SAFETY: Verified live top-level window owned by our PID.
     unsafe {
-        let _ = PostMessageW(hwnd, WM_MOUSEMOVE, 0, lp);
+        if PostMessageW(hwnd, WM_MOUSEMOVE, 0, lp) == 0 {
+            return Err("PostMessageW(WM_MOUSEMOVE) failed before mouse-down".into());
+        }
         if PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lp) == 0 {
             return Err("PostMessageW(WM_LBUTTONDOWN) failed".into());
         }
@@ -685,7 +707,9 @@ pub fn send_client_click(
     std::thread::sleep(std::time::Duration::from_millis(40));
     // SAFETY: Paired mouse-up on verified HWND.
     unsafe {
-        let _ = PostMessageW(hwnd, WM_LBUTTONUP, 0, lp);
+        if PostMessageW(hwnd, WM_LBUTTONUP, 0, lp) == 0 {
+            return Err("mouse-down was queued but mouse-up failed; input outcome is unknown".into());
+        }
     }
     Ok((cx, cy))
 }
@@ -713,13 +737,16 @@ pub fn send_client_drag(
 
     // SAFETY: Verified live top-level window owned by our PID.
     unsafe {
-        let _ = PostMessageW(hwnd, WM_MOUSEMOVE, 0, start_lp);
+        if PostMessageW(hwnd, WM_MOUSEMOVE, 0, start_lp) == 0 {
+            return Err("PostMessageW(WM_MOUSEMOVE) failed before drag".into());
+        }
         std::thread::sleep(std::time::Duration::from_millis(25));
         if PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, start_lp) == 0 {
             return Err("PostMessageW(WM_LBUTTONDOWN) failed".into());
         }
     }
 
+    let mut move_failed = false;
     for idx in 1..=steps {
         let t = (idx as f64) / (steps as f64);
         let mx = ((sx as f64) + ((ex - sx) as f64) * t).round() as i32;
@@ -727,7 +754,10 @@ pub fn send_client_drag(
         let lp = pack_lparam(mx, my);
         // SAFETY: Interpolated drag move with `MK_LBUTTON`.
         unsafe {
-            let _ = PostMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, lp);
+            if PostMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, lp) == 0 {
+                move_failed = true;
+                break;
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(18));
     }
@@ -735,7 +765,12 @@ pub fn send_client_drag(
     let end_lp = pack_lparam(ex, ey);
     // SAFETY: Paired mouse-up on verified HWND.
     unsafe {
-        let _ = PostMessageW(hwnd, WM_LBUTTONUP, 0, end_lp);
+        if PostMessageW(hwnd, WM_LBUTTONUP, 0, end_lp) == 0 {
+            return Err("drag started but mouse-up failed; input outcome is unknown".into());
+        }
+    }
+    if move_failed {
+        return Err("drag move failed after mouse-down; mouse-up was queued and outcome is unknown".into());
     }
     Ok(((sx, sy), (ex, ey)))
 }
@@ -753,9 +788,32 @@ pub fn send_window_key(pid: u32, hwnd_val: usize, vk: u16) -> Result<(), String>
     std::thread::sleep(std::time::Duration::from_millis(25));
     // SAFETY: Paired key-up on verified HWND.
     unsafe {
-        let _ = PostMessageW(hwnd, WM_KEYUP, usize::from(vk), 0);
+        if PostMessageW(hwnd, WM_KEYUP, usize::from(vk), 0) == 0 {
+            return Err("key-down was queued but key-up failed; input outcome is unknown".into());
+        }
     }
     Ok(())
+}
+
+/// @summary Detect a capture whose RGB channels contain no visible pixel information.
+fn capture_is_black(bgra: &[u8]) -> bool {
+    bgra.as_chunks::<4>().0.iter().all(|pixel| pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0)
+}
+
+/// @summary Revalidate the foreground game's owner and exact window rectangle around a screen capture.
+fn foreground_window_matches(win: &LiveWindowInfo) -> bool {
+    let hwnd = win.handle as Hwnd;
+    let mut rect = Rect::default();
+    let mut pid = 0;
+    // SAFETY: The pointers address writable stack values and the HWND is only queried.
+    unsafe {
+        GetForegroundWindow() == hwnd && IsWindowVisible(hwnd) != 0
+            && GetWindowThreadProcessId(hwnd, &mut pid) != 0 && pid == win.process_id
+            && GetWindowRect(hwnd, &mut rect) != 0
+            && rect.left == win.left && rect.top == win.top
+            && rect.right.checked_sub(rect.left) == Some(win.width)
+            && rect.bottom.checked_sub(rect.top) == Some(win.height)
+    }
 }
 
 fn capture_hwnd_png(win: &LiveWindowInfo) -> Result<String, String> {
@@ -809,12 +867,54 @@ fn capture_hwnd_png(win: &LiveWindowInfo) -> Result<String, String> {
 
     // SAFETY: Select DIB into compatible memory DC, restore old bitmap before deleting `_bm_guard`.
     let prev_obj = unsafe { SelectObject(hdc_mem, hbm as Hgdiobj) };
-    // SAFETY: Attempt full rendered capture (`PW_RENDERFULLCONTENT`), then basic `PrintWindow`, then `BitBlt`.
-    let printed = unsafe {
-        PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT) != 0
-            || PrintWindow(hwnd, hdc_mem, 0) != 0
-            || BitBlt(hdc_mem, 0, 0, w, h, hdc_win, 0, 0, SRCCOPY) != 0
-    };
+    let pixel_count = (w as usize) * (h as usize);
+    let mut printed = false;
+    let mut visible = false;
+    for method in 0..3 {
+        // SAFETY: The DIB is selected into a valid memory DC; the window DC remains live.
+        let succeeded = unsafe {
+            match method {
+                0 => PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT) != 0,
+                1 => PrintWindow(hwnd, hdc_mem, 0) != 0,
+                _ => BitBlt(hdc_mem, 0, 0, w, h, hdc_win, 0, 0, SRCCOPY) != 0,
+            }
+        };
+        if succeeded {
+            printed = true;
+            // SAFETY: Flush drawing before inspecting the DIB, which is valid until its guard drops.
+            unsafe { GdiFlush(); }
+            let pixels = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, pixel_count * 4) };
+            if !capture_is_black(pixels) {
+                visible = true;
+                break;
+            }
+        }
+    }
+    if !visible {
+        // SAFETY: Query foreground ownership and primary-screen dimensions before using the screen DC.
+        let screen_eligible = unsafe {
+            foreground_window_matches(win) && win.left >= 0 && win.top >= 0
+                && win.left.checked_add(w).is_some_and(|right| right <= GetSystemMetrics(0))
+                && win.top.checked_add(h).is_some_and(|bottom| bottom <= GetSystemMetrics(1))
+        };
+        if screen_eligible {
+            // SAFETY: A null HWND requests the screen DC and is paired with ReleaseDC(NULL, ...).
+            let screen_dc = unsafe { GetDC(null_mut()) };
+            if !screen_dc.is_null() {
+                let _screen_guard = WindowDcGuard(null_mut(), screen_dc);
+                // SAFETY: Both DCs are valid; source coordinates are within the primary screen.
+                let succeeded = unsafe { BitBlt(hdc_mem, 0, 0, w, h, screen_dc, win.left, win.top, SRCCOPY) != 0 };
+                unsafe { GdiFlush(); }
+                // SAFETY: The DIB remains allocated and selected until the guards are dropped.
+                let pixels = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, pixel_count * 4) };
+                /* @summary Discard the screen image if foreground ownership changes during capture. */
+                if succeeded && foreground_window_matches(win) && !capture_is_black(pixels) {
+                    visible = true;
+                    printed = true;
+                }
+            }
+        }
+    }
     // SAFETY: Flush GDI drawing commands and unselect our bitmap.
     unsafe {
         let _ = GdiFlush();
@@ -823,8 +923,10 @@ fn capture_hwnd_png(win: &LiveWindowInfo) -> Result<String, String> {
     if !printed {
         return Err("PrintWindow and BitBlt both failed capturing game window".into());
     }
+    if !visible {
+        return Err("Window capture returned only black pixels; a visible game image could not be verified".into());
+    }
 
-    let pixel_count = (w as usize) * (h as usize);
     // SAFETY: `bits_ptr` points to `w * h * 4` bytes owned by live `hbm` until `_bm_guard` drops.
     let bgra = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, pixel_count * 4) };
     let mut rgb = Vec::with_capacity(pixel_count * 3);

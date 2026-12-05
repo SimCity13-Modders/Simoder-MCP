@@ -159,7 +159,7 @@ impl SdHostApiV2 {
 pub struct SdSemanticHostApiV2 {
     /// Exact struct byte size (`>= 12`/`16` on `i686`, `>= 16`/`24` on `x86_64`).
     pub size: u32,
-    /// Schema version (`1`, `2`, or `3`).
+    /// Schema version (`1`..=`5`).
     pub version: u32,
     /// Owning-thread JS evaluation callback (`(script_fn, arg_json) -> Result<String, String>`).
     pub eval_ui_js: extern "C" fn(
@@ -198,6 +198,9 @@ pub struct SdSemanticHostApiV2 {
     pub set_mod_enabled: Option<extern "C" fn(*const u8, usize, u32, *mut u8, usize, *mut usize) -> u32>,
     /// Optional v4 current loader snapshot callback.
     pub runtime_snapshot: Option<extern "C" fn(*mut u8, usize, *mut usize) -> u32>,
+    /// Optional v5 game-thread retail debug-tool overlay installation callback.
+    pub install_debug_tool_overlay:
+        Option<extern "C" fn(u32, u32, *mut u8, usize, *mut usize) -> u32>,
 }
 
 pub(crate) static HOST_SEMANTIC_API_PTR: AtomicUsize = AtomicUsize::new(0);
@@ -599,6 +602,7 @@ fn start_global_http_server_on_admit() -> SdResult {
         .with_host_log(log_bridge.clone())
         .with_mod_control(crate::abi_bridges::host_mod_control_bridge())
         .with_runtime_snapshot(crate::abi_bridges::host_runtime_snapshot_bridge())
+        .with_debug_tool_overlay(crate::abi_bridges::host_debug_tool_overlay_bridge())
         .with_external_tools(crate::abi_bridges::host_external_tools_bridge(log_bridge)),
     );
     let engine = Arc::new(McpServerEngine::new(lifecycle, auth, backend));

@@ -44,6 +44,10 @@
 
 ## Built-in MCP Tools
 
+See the [tool inventory](docs/tool-inventory.md) for live backend dependencies,
+known gaps and the limited game evidence; listing a tool does not imply it is
+fully qualified.
+
 | Category | Tools |
 | --- | --- |
 | **Session & Lifecycle** | `simcity_get_startup_state`, `simcity_start_session`, `simcity_enter_game`, `simcity_confirm_stage`, `simcity_get_native_session`, `simcity_close_game`, `simcity_get_diagnostics` |
@@ -56,8 +60,10 @@ With a v4 loader host, mod control changes the global setting and the runtime
 snapshot includes loader state and available script generations. Region overrides
 and asynchronous initialization affect the effective result. Component snapshots
 are collected separately, so a fresh observation is not an atomic transaction.
-Older hosts retain filesystem observations. Game-code export, debug-tool overlay
-installation, and bridge telemetry remain unavailable in the live backend. Check
+Older hosts retain filesystem observations. Debug-tool overlay installation
+remains unavailable in the live backend. Bridge telemetry requires a compatible
+Base UI and reports its JavaScript wrapper coverage and dropped records; it does
+not observe calls that bypass those wrappers. Check
 `simoder_get_capabilities` before relying on a live integration.
 
 *(Plus dynamic `<mod_id>.<tool_name>` tools contributed by loaded mods such as [Simoder-UI-Inspector](https://github.com/SimCity13-Modders/Simoder-UI-Inspector).)*

@@ -308,10 +308,7 @@ impl BuiltinToolId {
                 })
                 .map(CallToolResult::success),
             Self::SimCityEnterGame => {
-                let timeout = args
-                    .get("timeoutSeconds")
-                    .and_then(JsonValue::as_i64)
-                    .unwrap_or(60) as i32;
+                let timeout = session_timeout(args, 60)?;
                 host.native_session(NativeSessionRequest {
                     operation: NativeSessionOperation::EnterMenu,
                     region_id: None,
@@ -390,10 +387,7 @@ impl BuiltinToolId {
             Self::SimCityLoadCity => {
                 let region_id = require_u32(args, "regionId")?;
                 let city_id = require_u32(args, "cityId")?;
-                let timeout = args
-                    .get("timeoutSeconds")
-                    .and_then(JsonValue::as_i64)
-                    .unwrap_or(90) as i32;
+                let timeout = session_timeout(args, 90)?;
                 host.native_session(NativeSessionRequest {
                     operation: NativeSessionOperation::LoadCity,
                     region_id: Some(region_id),
@@ -707,6 +701,16 @@ fn is_canonical_decimal_segment(s: &str) -> bool {
     s == "0" || !s.starts_with('0')
 }
 
+/// @summary Validate session deadlines before dispatching a potentially mutating operation.
+fn session_timeout(args: &JsonValue, default: i32) -> Result<i32, McpToolError> {
+    match args.get("timeoutSeconds") {
+        None => Ok(default),
+        Some(value) => value.as_i64().filter(|v| (1..=300).contains(v))
+            .map(|v| v as i32)
+            .ok_or_else(|| McpToolError::public("Use timeoutSeconds between 1 and 300.")),
+    }
+}
+
 fn require_str<'a>(args: &'a JsonValue, field: &str) -> Result<&'a str, McpToolError> {
     args.get(field)
         .and_then(JsonValue::as_str)
@@ -746,4 +750,22 @@ fn require_bool(args: &JsonValue, field: &str) -> Result<bool, McpToolError> {
     args.get(field)
         .and_then(JsonValue::as_bool)
         .ok_or_else(|| McpToolError::public(format!("missing required boolean argument '{field}'")))
+}
+
+#[cfg(test)]
+mod session_timeout_tests {
+    use super::session_timeout;
+    use serde_json::json;
+
+    /// @summary Reject invalid deadlines before entering the game or loading a city.
+    #[test]
+    fn session_deadlines_are_bounded_and_do_not_wrap() {
+        assert_eq!(session_timeout(&json!({}), 90).unwrap(), 90);
+        for value in [json!(1), json!(300)] {
+            assert!(session_timeout(&json!({"timeoutSeconds": value}), 60).is_ok());
+        }
+        for value in [json!(0), json!(-1), json!(301), json!(4294967297u64), json!("60"), json!(null)] {
+            assert!(session_timeout(&json!({"timeoutSeconds": value}), 60).is_err());
+        }
+    }
 }
