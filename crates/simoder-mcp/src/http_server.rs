@@ -160,13 +160,27 @@ fn accept_loop(
                 let guard = ConnectionGuard(Arc::clone(&active_connections));
                 let conn_engine = Arc::clone(&engine);
                 let conn_session = default_session_id.clone();
+                static LAST_SPAWN_ERR_MS: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
                 if let Err(error) = thread::Builder::new()
                     .name("simoder-mcp-conn".to_string())
                     .spawn(move || {
                         let _guard = guard;
                         handle_connection(stream, &conn_engine, &conn_session);
                     }) {
-                    eprintln!("Simoder MCP: failed to start connection worker: {error}");
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let prev = LAST_SPAWN_ERR_MS.load(Ordering::Relaxed);
+                    if now_ms.saturating_sub(prev) >= 5000
+                        && LAST_SPAWN_ERR_MS
+                            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        eprintln!("Simoder MCP: failed to start connection worker: {error}");
+                    }
+                    thread::sleep(Duration::from_millis(100));
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
