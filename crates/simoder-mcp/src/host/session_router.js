@@ -882,6 +882,79 @@
             };
             break;
 
+        case "dismiss-load-alert":
+            // The retail keeps its load-failure alert as a modal dialog: while it is laid out the
+            // front end ignores new commands, and posted Win32 clicks never reach EAWebKit's
+            // handlers, so the alert is dismissed here through the event sequence a pointer
+            // produces. Only a panel that is both laid out and carrying the load-failure message
+            // counts; every dialog panel exists in the document from the start.
+            var dlDoc = window.document;
+            if (!dlDoc || typeof dlDoc.querySelectorAll !== "function") {
+                throw new Error("DOM querySelectorAll is unavailable.");
+            }
+            var dlPanels = dlDoc.querySelectorAll("div.Panel_flatFill_Bottom");
+            var dlPanel = null;
+            for (var dlp = 0; dlp < dlPanels.length; dlp++) {
+                var dlpr = typeof dlPanels[dlp].getBoundingClientRect === "function" ? dlPanels[dlp].getBoundingClientRect() : null;
+                var dlpt = dlPanels[dlp].textContent ? String(dlPanels[dlp].textContent) : "";
+                if (dlpr && dlpr.width > 0 && dlpr.height > 0 && dlpt.indexOf("Unable to load the city") >= 0) {
+                    dlPanel = dlPanels[dlp];
+                    break;
+                }
+            }
+            if (!dlPanel) {
+                result = { dismissed: false, reason: "no visible load-failure alert", events: [] };
+                break;
+            }
+            var dlButtons = dlPanel.querySelectorAll("div.cButton");
+            var dlTarget = null;
+            for (var dlb = 0; dlb < dlButtons.length; dlb++) {
+                var dlbr = typeof dlButtons[dlb].getBoundingClientRect === "function" ? dlButtons[dlb].getBoundingClientRect() : null;
+                var dlbt = dlButtons[dlb].textContent ? String(dlButtons[dlb].textContent).replace(/^\s+|\s+$/g, "") : "";
+                if (dlbr && dlbr.width > 0 && dlbr.height > 0 && dlbt === "Okay") {
+                    dlTarget = dlButtons[dlb];
+                    break;
+                }
+            }
+            if (!dlTarget) {
+                result = { dismissed: false, reason: "the alert has no laid-out Okay button", events: [] };
+                break;
+            }
+            var dlRect = dlTarget.getBoundingClientRect();
+            var dlX = dlRect.left + dlRect.width / 2;
+            var dlY = dlRect.top + dlRect.height / 2;
+            var dlFired = [];
+            var dlTypes = ["mousedown", "mouseup", "click"];
+            for (var dlt = 0; dlt < dlTypes.length; dlt++) {
+                var dlEvent = null;
+                if (typeof window.MouseEvent === "function") {
+                    dlEvent = new window.MouseEvent(dlTypes[dlt], {
+                        bubbles: true,
+                        cancelable: true,
+                        clientX: dlX,
+                        clientY: dlY,
+                        button: 0
+                    });
+                } else if (dlDoc.createEvent) {
+                    dlEvent = dlDoc.createEvent("MouseEvents");
+                    if (dlEvent && typeof dlEvent.initMouseEvent === "function") {
+                        dlEvent.initMouseEvent(dlTypes[dlt], true, true, window, 1, dlX, dlY, dlX, dlY, false, false, false, false, 0, null);
+                    }
+                }
+                if (!dlEvent) {
+                    continue;
+                }
+                var dlAccepted = dlTarget.dispatchEvent(dlEvent);
+                dlFired.push({ type: dlTypes[dlt], defaultPrevented: !dlAccepted });
+            }
+            result = {
+                dismissed: dlFired.length > 0,
+                reason: dlFired.length > 0 ? "" : "the engine cannot build pointer events",
+                events: dlFired,
+                message: String(dlPanel.textContent || "").slice(0, 120)
+            };
+            break;
+
         case "simoder-ui-state":
             var docRef = window.document;
             var uiHost = window.__simoderUiHost || null;

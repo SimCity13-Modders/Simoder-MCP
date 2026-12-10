@@ -4,6 +4,8 @@
 //! and unit/zone diff utilities backing [`super::LiveHostBackend`].
 
 use std::collections::BTreeSet;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,6 +19,21 @@ pub(super) const SESSION_ROUTER_JS: &str = include_str!("session_router.js");
 
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const DEFAULT_ROUTER_TIMEOUT_MS: u32 = 8_000;
+
+/// How long a dispatched load may stay off the `loading` phase before the tool stops waiting.
+///
+/// The retail front end reaches its loading phase within a frame or two of an accepted command, so a
+/// dispatch that produced no loading phase for this long is blocked rather than slow.
+const LOAD_DISPATCH_STALL: Duration = Duration::from_secs(15);
+
+/// Poll stride for the front-end alert check: every `ALERT_POLL_STRIDE` polls.
+const ALERT_POLL_STRIDE: u32 = 5;
+
+/// Front-end panel class that hosts every retail alert dialog.
+const FRONT_END_ALERT_PANEL_SELECTOR: &str = "div.Panel_flatFill_Bottom";
+
+/// Phrase carried by the retail's city-load failure alert.
+const CITY_LOAD_FAILURE_ALERT: &str = "Unable to load the city";
 
 /// @summary Resolve a unique claimed Sandbox city from the game's actual region and latest-box data.
 /// @return Canonical region, city and city UID, or an error before any game mutation.
@@ -135,9 +152,30 @@ pub(super) fn execute_native_session(
         )?;
     }
 
+    let mut dismissed_load_alert = false;
     if request.operation == NativeSessionOperation::LoadCity {
         await_frontend_ready(js_bridge, deadline)?;
+        // A failed load leaves the retail alert open, and the front end ignores further commands
+        // while it is showing: dismiss it here, and refuse when that is not possible.
+        if let Some(alert) = front_end_city_load_alert(js_bridge) {
+            if !dismiss_front_end_city_load_alert(js_bridge) {
+                return Err(McpToolError::public(format!(
+                    "The game is showing its city-load failure alert (\"{alert}\"), which blocks a new load, and the tool could not dismiss it: acknowledge the alert in the game and retry."
+                )));
+            }
+            thread::sleep(POLL_INTERVAL);
+            // Delivered events are not proof that the dialog closed, so the dismissal is verified.
+            if let Some(alert) = front_end_city_load_alert(js_bridge) {
+                return Err(McpToolError::public(format!(
+                    "The game is showing its city-load failure alert (\"{alert}\") and kept it up after the tool's dismissal attempt: acknowledge the alert in the game and retry."
+                )));
+            }
+            dismissed_load_alert = true;
+        }
     }
+    let load_log_len = (request.operation == NativeSessionOperation::LoadCity)
+        .then(loader_log_len)
+        .flatten();
 
     let op_name = match request.operation {
         NativeSessionOperation::SkipIntro => "skip-intro",
@@ -163,6 +201,7 @@ pub(super) fn execute_native_session(
         "argument": request.argument,
     });
     let initial_result = eval_router_op(js_bridge, packet, DEFAULT_ROUTER_TIMEOUT_MS)?;
+    let dispatched_at = Instant::now();
 
     if !matches!(
         request.operation,
@@ -177,6 +216,8 @@ pub(super) fn execute_native_session(
         }));
     }
 
+    let mut saw_loading = false;
+    let mut polls_without_loading: u32 = 0;
     while Instant::now() < deadline {
         let Ok(observation) = eval_router_op(
             js_bridge,
@@ -199,6 +240,37 @@ pub(super) fn execute_native_session(
             thread::sleep(POLL_INTERVAL);
             continue;
         }
+        if request.operation == NativeSessionOperation::LoadCity {
+            saw_loading |= phase == "loading";
+            if load_aborted(phase, saw_loading) || load_log_failure(load_log_len) {
+                let detail = front_end_city_load_alert(js_bridge).map_or_else(
+                    || {
+                        "The game returned to its main menu while loading the city, so the load was refused or failed (retail records SC_CITY_LOAD_FAILED_ERROR). Inspect the city save and the selected region environment before retrying.".to_string()
+                    },
+                    |alert| {
+                        format!(
+                            "The game refused the city load (\"{alert}\") and returned to its main menu (retail records SC_CITY_LOAD_FAILED_ERROR). Inspect the city save and the selected region environment before retrying."
+                        )
+                    },
+                );
+                return Err(McpToolError::public(detail));
+            }
+            if !saw_loading {
+                polls_without_loading += 1;
+                if polls_without_loading.is_multiple_of(ALERT_POLL_STRIDE)
+                    && let Some(alert) = front_end_city_load_alert(js_bridge)
+                {
+                    return Err(McpToolError::public(format!(
+                        "The game is showing its city-load failure alert (\"{alert}\") and ignores new load commands until it is acknowledged: dismiss the alert and retry."
+                    )));
+                }
+                if dispatched_at.elapsed() >= LOAD_DISPATCH_STALL {
+                    return Err(McpToolError::public(
+                        "The load command was accepted but the game never entered its loading phase: a front-end dialog (for example the retail load-failure alert) is blocking it. Dismiss any open dialog and retry.",
+                    ));
+                }
+            }
+        }
         let completed = match request.operation {
             NativeSessionOperation::EnterMenu => matches!(phase, "main_menu" | "city"),
             NativeSessionOperation::LoadCity => is_loaded_city(&observation, &initial_result),
@@ -208,6 +280,7 @@ pub(super) fn execute_native_session(
             return Ok(json!({
                 "result": {
                     "completed": true,
+                    "dismissedLoadAlert": dismissed_load_alert,
                     "processId": game_pid,
                     "observedAtUtc": observed_at_utc(),
                     "result": observation
@@ -256,6 +329,159 @@ fn await_frontend_ready(
     Err(McpToolError::public(
         "Intro/preload did not complete; no city load command was published.",
     ))
+}
+
+/// @summary Detect that a city load was aborted: once the game has shown its loading phase, a
+/// return to the main menu means the load was refused or failed, so the tool reports an error
+/// instead of waiting out its whole timeout.
+fn load_aborted(phase: &str, saw_loading: bool) -> bool {
+    saw_loading && phase == "main_menu"
+}
+
+/// @summary Detect the retail's load-failure report in a chunk of the loader log.
+///
+/// The game logs `AddTelemetry(SC_CITY_LOAD_FAILED_ERROR <code>)` when it abandons a city load, so
+/// the tool can report the failure immediately instead of waiting out its timeout: the router's
+/// `observe` state after a failed load is identical to the state before it.
+fn log_reports_load_failure(tail: &str) -> bool {
+    tail.contains("SC_CITY_LOAD_FAILED_ERROR")
+}
+
+/// @summary Read the retail's city-load failure alert from the front end, if it is showing.
+///
+/// A failed load leaves the retail's "Unable to load the city at this time." alert open, and the
+/// front end ignores further commands while it is up: a load dispatched behind it never starts and
+/// the tool would otherwise wait out its whole timeout with no observable effect. The alert text is
+/// the game's own message, so it is reported instead of a generic timeout.
+fn front_end_city_load_alert(js_bridge: Option<&UiJsEvalFn>) -> Option<String> {
+    let reply = eval_router_op(
+        js_bridge,
+        json!({
+            "op": "query-ui-dom",
+            "selector": FRONT_END_ALERT_PANEL_SELECTOR,
+            "limit": 32,
+            "includeComputedStyle": false
+        }),
+        DEFAULT_ROUTER_TIMEOUT_MS,
+    )
+    .ok()?;
+    visible_city_load_alert(&reply)
+}
+
+/// @summary Dismiss the retail's city-load failure alert so a load can be dispatched again.
+///
+/// Posted Win32 clicks do not reach the `EAWebKit` handlers, so the router dispatches the pointer
+/// event sequence on the alert's own laid-out Okay button. `true` means an alert was laid out and
+/// the events were delivered; the caller re-reads the front end to confirm the dismissal.
+fn dismiss_front_end_city_load_alert(js_bridge: Option<&UiJsEvalFn>) -> bool {
+    eval_router_op(
+        js_bridge,
+        json!({ "op": "dismiss-load-alert" }),
+        DEFAULT_ROUTER_TIMEOUT_MS,
+    )
+    .ok()
+    .and_then(|reply| reply.get("dismissed").and_then(JsonValue::as_bool))
+    .unwrap_or(false)
+}
+
+/// @summary Extract the alert message from a `query-ui-dom` reply.
+///
+/// Every alert panel exists in the front end from the start, so only a panel with a laid-out box is
+/// showing; a hidden panel reports a zero-width, zero-height rect.
+fn visible_city_load_alert(reply: &JsonValue) -> Option<String> {
+    reply
+        .get("elements")?
+        .as_array()?
+        .iter()
+        .find_map(|element| {
+            let rect = element.get("rect")?;
+            let visible = rect.get("width").and_then(JsonValue::as_f64).unwrap_or(0.0) > 0.0
+                && rect.get("height").and_then(JsonValue::as_f64).unwrap_or(0.0) > 0.0;
+            if !visible {
+                return None;
+            }
+            city_load_alert_message(element.get("text").and_then(JsonValue::as_str)?)
+        })
+}
+
+/// @summary Take the alert's own sentence out of the panel's concatenated label text.
+///
+/// The panel element's text is every child label joined without separators
+/// (`ALERTUnable to load the city at this time. Please try again.texttexttextOkay…`), so the message
+/// ends where the next label begins.
+fn city_load_alert_message(panel_text: &str) -> Option<String> {
+    let tail = &panel_text[panel_text.find(CITY_LOAD_FAILURE_ALERT)?..];
+    let end = tail
+        .find(".text")
+        .map(|index| index + 1)
+        .or_else(|| tail.find('.').map(|index| index + 1))
+        .unwrap_or(tail.len());
+    Some(tail[..end].trim().to_string())
+}
+
+/// @summary Candidate loader-log paths, most specific root first.
+///
+/// The DevTool mod runs inside the game process. The game executable sits one level below the
+/// install root (`<root>/SimCity/SimCity.exe`, with the loader data in `<root>/simoder`), so both the
+/// executable's parent and its grandparent are candidates; the process working directory is kept as
+/// a last fallback.
+fn loader_log_paths() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        roots.push(parent.to_path_buf());
+        if let Some(install_root) = parent.parent() {
+            roots.push(install_root.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && !roots.contains(&cwd)
+    {
+        roots.push(cwd);
+    }
+    roots
+        .into_iter()
+        .map(|root| root.join("simoder").join("logs").join("sc13modloader.log"))
+        .collect()
+}
+
+/// @summary Loader log of the running game: the first candidate that exists on disk.
+fn loader_log_path() -> Option<PathBuf> {
+    loader_log_paths().into_iter().find(|path| path.is_file())
+}
+
+/// @summary Current loader-log length, taken before a load dispatch.
+fn loader_log_len() -> Option<u64> {
+    let path = loader_log_path()?;
+    std::fs::metadata(path).ok().map(|metadata| metadata.len())
+}
+
+/// @summary Whether the loader log appended a retail load-failure report after `since`.
+///
+/// The loader log is verbose (hundreds of lines per second while the game boots or loads), so the
+/// window from the pre-dispatch length is generous: a failed load writes its telemetry only after
+/// the retail loading screen has already produced a lot of output.
+fn load_log_failure(since: Option<u64>) -> bool {
+    let Some(since) = since else {
+        return false;
+    };
+    let Some(path) = loader_log_path() else {
+        return false;
+    };
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    if file.seek(SeekFrom::Start(since)).is_err() {
+        return false;
+    }
+    let mut appended = Vec::new();
+    if file.take(1024 * 1024).read_to_end(&mut appended).is_err() {
+        return false;
+    }
+    // The loader log interleaves game text that is not valid UTF-8, so a lossy decode is required:
+    // `read_to_string` would fail and silently disable the check.
+    log_reports_load_failure(&String::from_utf8_lossy(&appended))
 }
 
 fn is_loaded_city(observation: &JsonValue, expected: &JsonValue) -> bool {
@@ -318,6 +544,48 @@ mod snapshot_tests {
         assert!(resolve_session_target(&unsafe_region, None, LaunchMode::Play, Some("Test"), Some("City")).is_err());
         assert!(canonical_id(Some(&json!("+1"))).is_err());
         assert!(canonical_id(Some(&json!("01"))).is_err());
+    }
+
+    /// @summary A load aborts only after the loading phase was observed, so a slow dispatch is not
+    /// mistaken for a refusal.
+    #[test]
+    fn detects_an_aborted_city_load() {
+        assert!(load_aborted("main_menu", true));
+        assert!(!load_aborted("main_menu", false));
+        assert!(!load_aborted("loading", true));
+        assert!(!load_aborted("city", true));
+    }
+
+    /// @summary The loader log's retail failure report is recognised; a normal log is not.
+    #[test]
+    fn detects_the_retail_load_failure_report() {
+        assert!(log_reports_load_failure(
+            "[GAME] AddTelemetry(SC_CITY_LOAD_FAILED_ERROR 102)"
+        ));
+        assert!(!log_reports_load_failure(
+            "[LOADER] UI view phase -> 'city'"
+        ));
+    }
+
+    /// @summary A visible retail alert yields the game's own message, while an unlaid-out alert
+    /// panel (retail creates every dialog up front and hides it) is not mistaken for one.
+    #[test]
+    fn detects_the_retail_load_failure_alert() {
+        fn panel(width: f64, text: &str) -> JsonValue {
+            json!({"rect": {"width": width, "height": 30.0}, "text": text})
+        }
+        let alert = "ALERTUnable to load the city at this time. Please try again.texttexttextOkay";
+        let showing = json!({"elements": [panel(0.0, alert), panel(463.0, alert)]});
+        assert_eq!(
+            visible_city_load_alert(&showing).as_deref(),
+            Some("Unable to load the city at this time. Please try again.")
+        );
+        let hidden = json!({"elements": [panel(0.0, alert)]});
+        assert_eq!(visible_city_load_alert(&hidden), None);
+        let unrelated = json!({"elements": [panel(200.0, "Quit SimCitySave Game")]});
+        assert_eq!(visible_city_load_alert(&unrelated), None);
+        assert_eq!(visible_city_load_alert(&json!({"elements": []})), None);
+        assert_eq!(visible_city_load_alert(&json!({})), None);
     }
 
     /// @summary Reject malformed, partial and duplicate snapshots and detect a changed city.
