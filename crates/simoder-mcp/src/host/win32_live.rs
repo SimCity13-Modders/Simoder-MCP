@@ -29,6 +29,10 @@ const DIB_RGB_COLORS: u32 = 0;
 const BI_RGB: u32 = 0;
 const SRCCOPY: u32 = 0x00CC_0020;
 const PW_RENDERFULLCONTENT: u32 = 2;
+/// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`; negative values are valid context handles.
+const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+/// `GW_HWNDPREV`: the next window above this one in z-order, used for occlusion checks.
+const GW_HWNDPREV: u32 = 3;
 const WM_CLOSE: u32 = 0x0010;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
@@ -216,8 +220,11 @@ unsafe extern "system" {
     fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
     fn GetClassNameW(hwnd: Hwnd, lp_class_name: *mut u16, n_max_count: i32) -> i32;
     fn GetForegroundWindow() -> Hwnd;
+    fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd;
     fn GetDC(hwnd: Hwnd) -> Hdc;
     fn GetSystemMetrics(index: i32) -> i32;
+    fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+    fn SetProcessDPIAware() -> i32;
     fn GetWindowDC(hwnd: Hwnd) -> Hdc;
     fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
     fn PrintWindow(hwnd: Hwnd, hdc_blt: Hdc, n_flags: u32) -> i32;
@@ -529,13 +536,26 @@ fn select_game_window_from(windows: Vec<LiveWindowInfo>, pid: u32) -> Result<Liv
 
 #[cfg(test)]
 mod game_window_selection_tests {
-    use super::{LiveWindowInfo, capture_is_black, select_game_window_from};
+    use super::{LiveWindowInfo, capture_failure, capture_is_black, select_game_window_from};
 
     /// @summary Alpha bytes alone cannot make an otherwise black capture usable.
     #[test]
     fn identifies_black_capture_by_color_channels() {
         assert!(capture_is_black(&[0, 0, 0, 255, 0, 0, 0, 0]));
         assert!(!capture_is_black(&[0, 0, 0, 255, 0, 1, 0, 0]));
+    }
+
+    /// @summary A capture failure names the geometry and every attempted method, so the report
+    /// distinguishes an off-screen window from a rendering path that really returns black.
+    #[test]
+    fn capture_failure_reports_geometry_and_probes() {
+        let probes = vec!["print_full=black".to_string(), "screen=skipped(not_foreground_or_offscreen)".to_string()];
+        let message = capture_failure("only black pixels", &window(7, "Canvas", false), &probes);
+        assert!(message.starts_with("only black pixels"));
+        assert!(message.contains("window=100x100@0,0"));
+        assert!(message.contains("print_full=black"));
+        assert!(message.contains("screen=skipped(not_foreground_or_offscreen)"));
+        assert!(message.contains("dpiAware=per-monitor-v2"));
     }
 
     /// @summary Capture an explicitly selected live game window for visual validation.
@@ -816,7 +836,82 @@ fn foreground_window_matches(win: &LiveWindowInfo) -> bool {
     }
 }
 
+/// @summary Make this process per-monitor DPI aware once, so every window rectangle, screen
+/// metric and capture buffer uses physical pixels on a scaled display.
+///
+/// A DPI-unaware process is served virtualized rectangles for windows owned by an aware process
+/// such as the game, so a capture sized from `GetWindowRect` samples the wrong area of the swap
+/// chain and can come back black while the game is visibly rendering. `SetProcessDpiAwarenessContext`
+/// fails with `ERROR_ACCESS_DENIED` when the context was already set (for example by a host
+/// manifest), which is not an error here; the older `SetProcessDPIAware` is the fallback for a
+/// system that does not know the v2 context.
+fn ensure_dpi_awareness() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: Both calls only raise this process's DPI awareness; the previous awareness
+        // stays in effect when a call fails, so a failure only forfeits the sharper mapping.
+        unsafe {
+            if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+                let _ = SetProcessDPIAware();
+            }
+        }
+    });
+}
+
+/// @summary Describe a capture failure with the geometry and every attempted method, so a report
+/// says which path produced black pixels instead of only that the image was black.
+fn capture_failure(reason: &str, win: &LiveWindowInfo, probes: &[String]) -> String {
+    // SAFETY: `GetSystemMetrics` only reads primary-screen metrics and has no side effects.
+    let (screen_w, screen_h) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
+    format!(
+        "{reason} [window={}x{}@{},{} screen={screen_w}x{screen_h} dpiAware=per-monitor-v2 probes={}]",
+        win.width,
+        win.height,
+        win.left,
+        win.top,
+        probes.join(","),
+    )
+}
+
+/// @summary Report the visible windows stacked above `win` whose rectangle overlaps it.
+///
+/// A window-DC read returns black for the game's Direct3D swap chain, so the capture falls back to
+/// reading the screen rectangle the game occupies. That works without taking focus — an agent must
+/// not steal the user's foreground window — but it would record whatever covers the rectangle. This
+/// walk decides whether the rectangle is actually visible: a clean capture is only claimed when no
+/// visible window above the game overlaps it.
+///
+/// @return Titles of up to eight overlapping windows, empty when the game's rectangle is uncovered.
+fn blocking_windows_above(win: &LiveWindowInfo) -> Vec<String> {
+    let target = win.handle as Hwnd;
+    let mut out = Vec::new();
+    // SAFETY: The z-order walk only queries window state and stops at the top of the z-order.
+    let mut cursor = unsafe { GetWindow(target, GW_HWNDPREV) };
+    while !cursor.is_null() && out.len() < 8 {
+        let mut rect = Rect::default();
+        // SAFETY: Both calls only read the window; an invalid handle only yields zero.
+        let visible = unsafe { IsWindowVisible(cursor) != 0 && GetWindowRect(cursor, &mut rect) != 0 };
+        if visible && rectangles_overlap(rect.left, rect.top, rect.right, rect.bottom, win) {
+            let mut buffer = [0u16; 128];
+            // SAFETY: `buffer` has room for 128 UTF-16 units and the call writes at most that many.
+            let len = unsafe { GetWindowTextW(cursor, buffer.as_mut_ptr(), 128) }.max(0) as usize;
+            out.push(utf16_z_to_string(&buffer[..len.min(buffer.len())]));
+        }
+        // SAFETY: Continues the same z-order walk towards the topmost window.
+        cursor = unsafe { GetWindow(cursor, GW_HWNDPREV) };
+    }
+    out
+}
+
+/// @summary Whether an absolute rectangle intersects the window's rectangle.
+fn rectangles_overlap(left: i32, top: i32, right: i32, bottom: i32, win: &LiveWindowInfo) -> bool {
+    let win_right = win.left.saturating_add(win.width);
+    let win_bottom = win.top.saturating_add(win.height);
+    left < win_right && win.left < right && top < win_bottom && win.top < bottom
+}
+
 fn capture_hwnd_png(win: &LiveWindowInfo) -> Result<String, String> {
+    ensure_dpi_awareness();
     let hwnd = win.handle as Hwnd;
     let w = win.width.clamp(1, 8192);
     let h = win.height.clamp(1, 8192);
@@ -870,7 +965,13 @@ fn capture_hwnd_png(win: &LiveWindowInfo) -> Result<String, String> {
     let pixel_count = (w as usize) * (h as usize);
     let mut printed = false;
     let mut visible = false;
+    let mut probes: Vec<String> = Vec::new();
     for method in 0..3 {
+        let name = match method {
+            0 => "print_full",
+            1 => "print_border",
+            _ => "window_blt",
+        };
         // SAFETY: The DIB is selected into a valid memory DC; the window DC remains live.
         let succeeded = unsafe {
             match method {
@@ -884,33 +985,64 @@ fn capture_hwnd_png(win: &LiveWindowInfo) -> Result<String, String> {
             // SAFETY: Flush drawing before inspecting the DIB, which is valid until its guard drops.
             unsafe { GdiFlush(); }
             let pixels = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, pixel_count * 4) };
-            if !capture_is_black(pixels) {
+            let black = capture_is_black(pixels);
+            probes.push(format!("{name}={}", if black { "black" } else { "ok" }));
+            if !black {
                 visible = true;
                 break;
             }
+        } else {
+            probes.push(format!("{name}=failed"));
         }
     }
     if !visible {
-        // SAFETY: Query foreground ownership and primary-screen dimensions before using the screen DC.
-        let screen_eligible = unsafe {
-            foreground_window_matches(win) && win.left >= 0 && win.top >= 0
+        // SAFETY: Query visibility and primary-screen dimensions before using the screen DC.
+        let on_screen = unsafe {
+            IsWindowVisible(hwnd) != 0 && win.left >= 0 && win.top >= 0
                 && win.left.checked_add(w).is_some_and(|right| right <= GetSystemMetrics(0))
                 && win.top.checked_add(h).is_some_and(|bottom| bottom <= GetSystemMetrics(1))
         };
-        if screen_eligible {
-            // SAFETY: A null HWND requests the screen DC and is paired with ReleaseDC(NULL, ...).
-            let screen_dc = unsafe { GetDC(null_mut()) };
-            if !screen_dc.is_null() {
-                let _screen_guard = WindowDcGuard(null_mut(), screen_dc);
-                // SAFETY: Both DCs are valid; source coordinates are within the primary screen.
-                let succeeded = unsafe { BitBlt(hdc_mem, 0, 0, w, h, screen_dc, win.left, win.top, SRCCOPY) != 0 };
-                unsafe { GdiFlush(); }
-                // SAFETY: The DIB remains allocated and selected until the guards are dropped.
-                let pixels = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, pixel_count * 4) };
-                /* @summary Discard the screen image if foreground ownership changes during capture. */
-                if succeeded && foreground_window_matches(win) && !capture_is_black(pixels) {
-                    visible = true;
-                    printed = true;
+        if !on_screen {
+            probes.push("screen=skipped(offscreen_or_hidden)".to_string());
+        } else {
+            // Capture never takes focus: the user keeps their foreground window. The rectangle is
+            // only trusted when no visible window above the game overlaps it, so a covered window
+            // yields a reported reason instead of an image of somebody else's window.
+            let blocking = blocking_windows_above(win);
+            if !blocking.is_empty() {
+                probes.push(format!("screen=covered({})", blocking.join("|")));
+            } else {
+                let mut rect = Rect::default();
+                // SAFETY: The read only queries the window rectangle.
+                let unchanged = unsafe {
+                    GetWindowRect(hwnd, &mut rect) != 0
+                        && rect.left == win.left && rect.top == win.top
+                        && rect.right.checked_sub(rect.left) == Some(win.width)
+                        && rect.bottom.checked_sub(rect.top) == Some(win.height)
+                };
+                probes.push(format!("foreground={}", foreground_window_matches(win)));
+                if !unchanged {
+                    probes.push("screen=skipped(window_geometry_changed)".to_string());
+                } else {
+                    // SAFETY: A null HWND requests the screen DC and is paired with ReleaseDC(NULL, ...).
+                    let screen_dc = unsafe { GetDC(null_mut()) };
+                    if screen_dc.is_null() {
+                        probes.push("screen=no_dc".to_string());
+                    } else {
+                        let _screen_guard = WindowDcGuard(null_mut(), screen_dc);
+                        // SAFETY: Both DCs are valid; source coordinates are within the primary screen.
+                        let succeeded = unsafe { BitBlt(hdc_mem, 0, 0, w, h, screen_dc, win.left, win.top, SRCCOPY) != 0 };
+                        unsafe { GdiFlush(); }
+                        // SAFETY: The DIB remains allocated and selected until the guards are dropped.
+                        let pixels = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, pixel_count * 4) };
+                        if succeeded && !capture_is_black(pixels) {
+                            visible = true;
+                            printed = true;
+                            probes.push("screen=ok".to_string());
+                        } else {
+                            probes.push(format!("screen={}", if succeeded { "black" } else { "failed" }));
+                        }
+                    }
                 }
             }
         }
@@ -921,10 +1053,18 @@ fn capture_hwnd_png(win: &LiveWindowInfo) -> Result<String, String> {
         let _ = SelectObject(hdc_mem, prev_obj);
     }
     if !printed {
-        return Err("PrintWindow and BitBlt both failed capturing game window".into());
+        return Err(capture_failure(
+            "PrintWindow and BitBlt both failed capturing the game window",
+            win,
+            &probes,
+        ));
     }
     if !visible {
-        return Err("Window capture returned only black pixels; a visible game image could not be verified".into());
+        return Err(capture_failure(
+            "Window capture returned only black pixels; a visible game image could not be verified",
+            win,
+            &probes,
+        ));
     }
 
     // SAFETY: `bits_ptr` points to `w * h * 4` bytes owned by live `hbm` until `_bm_guard` drops.
