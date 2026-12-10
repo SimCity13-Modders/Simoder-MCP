@@ -142,6 +142,19 @@ pub trait HostDispatchProvider: Send + Sync {
         normalized_y: f64,
     ) -> Result<JsonValue, McpToolError>;
 
+    /// Post a normalized click to the current game window without a capture.
+    ///
+    /// `click` deliberately needs a fresh capture so a caller cannot click blind. This entry point
+    /// exists for a caller that already knows the point from the page itself (the UI Inspector's
+    /// element rect), where no screenshot may be obtainable — a window covered by another window is
+    /// still clickable through `WM_LBUTTONDOWN`, which needs no foreground. The default refuses, so
+    /// a host that cannot verify its window never clicks unverified.
+    fn click_at(&self, _normalized_x: f64, _normalized_y: f64) -> Result<JsonValue, McpToolError> {
+        Err(McpToolError::public(
+            "this host cannot post a click without a capture",
+        ))
+    }
+
     /// Send a capture-bound normalized left-button drag (`0.0..=1.0`).
     fn drag(
         &self,

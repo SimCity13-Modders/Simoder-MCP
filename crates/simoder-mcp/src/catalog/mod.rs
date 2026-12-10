@@ -451,10 +451,12 @@ impl BuiltinToolId {
                 Ok(CallToolResult::success_with_png(metadata, png_b64))
             }
             Self::SimCityClick => {
-                let capture_id = require_str(args, "captureId")?;
                 let nx = require_f64(args, "normalizedX")?;
                 let ny = require_f64(args, "normalizedY")?;
-                host.click(capture_id, nx, ny).map(CallToolResult::success)
+                match args.get("captureId").and_then(JsonValue::as_str) {
+                    Some(capture_id) => host.click(capture_id, nx, ny).map(CallToolResult::success),
+                    None => host.click_at(nx, ny).map(CallToolResult::success),
+                }
             }
             Self::SimCityDrag => {
                 let capture_id = require_str(args, "captureId")?;

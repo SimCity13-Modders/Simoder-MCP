@@ -56,8 +56,8 @@ impl BuiltinToolId {
                 ToolAnnotations::mutating(false, false),
             ),
             Self::SimCityClick => (
-                "Click a normalized point in an allowlisted window using an exact capture_id no older than ten seconds. Rejects stale or changed windows.",
-                json!({"type": "object", "properties": {"captureId": {"type": "string"}, "normalizedX": {"type": "number"}, "normalizedY": {"type": "number"}}, "required": ["captureId", "normalizedX", "normalizedY"]}),
+                "Click a normalized point in the verified game window. With captureId the point must match a capture no older than ten seconds and a stale window is rejected; without captureId the point is posted to the window directly, which also works while another window covers the game.",
+                json!({"type": "object", "properties": {"captureId": {"type": "string"}, "normalizedX": {"type": "number"}, "normalizedY": {"type": "number"}}, "required": ["normalizedX", "normalizedY"]}),
                 ToolAnnotations::mutating(false, false),
             ),
             Self::SimCityCloseGame => (

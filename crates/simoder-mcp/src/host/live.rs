@@ -459,6 +459,48 @@ impl HostDispatchProvider for LiveHostBackend {
         }
     }
 
+    fn click_at(&self, normalized_x: f64, normalized_y: f64) -> Result<JsonValue, McpToolError> {
+        if !normalized_x.is_finite()
+            || !normalized_y.is_finite()
+            || !(0.0..=1.0).contains(&normalized_x)
+            || !(0.0..=1.0).contains(&normalized_y)
+        {
+            return Err(McpToolError::public(
+                "normalizedX and normalizedY must be finite values within 0.0..=1.0",
+            ));
+        }
+        #[cfg(windows)]
+        {
+            // The page rect is the client area, so the same normalized point applies; the window
+            // itself is re-verified as owned by the game process before any message is posted.
+            let win = super::win32_live::select_game_window(self.game_pid)
+                .map_err(McpToolError::public)?;
+            let (cx, cy) = super::win32_live::send_client_click(
+                self.game_pid,
+                win.handle,
+                normalized_x,
+                normalized_y,
+            )
+            .map_err(McpToolError::public)?;
+            Ok(json!({
+                "result": {
+                    "accepted": true,
+                    "clientX": cx,
+                    "clientY": cy,
+                    "mechanism": "win32-postmessage",
+                    "verified": "window-ownership",
+                    "capturedAt": JsonValue::Null
+                }
+            }))
+        }
+        #[cfg(not(windows))]
+        {
+            Err(McpToolError::public(
+                "window click injection is only supported on Windows hosts",
+            ))
+        }
+    }
+
     fn drag(
         &self,
         capture_id: &str,
