@@ -335,7 +335,7 @@ impl LiveHostBackend {
         visible_only: bool,
         max_nodes: u32,
     ) -> Result<JsonValue, McpToolError> {
-        let _guard = self.session_mutex.lock();
+        let _guard = self.lock_session()?;
         let res = eval_router_op(
             self.js_bridge.as_ref(),
             json!({
@@ -356,7 +356,7 @@ impl LiveHostBackend {
         limit: u32,
         include_computed_style: bool,
     ) -> Result<JsonValue, McpToolError> {
-        let _guard = self.session_mutex.lock();
+        let _guard = self.lock_session()?;
         let res = eval_router_op(
             self.js_bridge.as_ref(),
             json!({
@@ -371,7 +371,7 @@ impl LiveHostBackend {
     }
 
     pub(super) fn get_ui_state_live(&self) -> Result<JsonValue, McpToolError> {
-        let _guard = self.session_mutex.lock();
+        let _guard = self.lock_session()?;
         let res = eval_router_op(
             self.js_bridge.as_ref(),
             json!({ "op": "simoder-ui-state" }),

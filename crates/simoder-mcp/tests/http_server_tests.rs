@@ -218,3 +218,69 @@ fn streamable_http_server_serves_health_and_mcp_only_while_admitted_and_closes_o
     server.stop();
     assert!(TcpStream::connect(addr).is_err());
 }
+
+/// @summary Abandoned requests (the client writes its frame and closes without reading the answer)
+/// must not wedge the endpoint for later clients (`MiamiCenter/Simoder-DevTools-MCP#8`).
+#[test]
+fn abandoned_requests_do_not_block_later_clients() {
+    let lifecycle = Arc::new(NativeMcpLifecycle::new());
+    let owner = SdHandle {
+        slot: 1,
+        generation: 1,
+    };
+    lifecycle.prepare_v2(&SdHostApiV2::new(owner));
+    lifecycle.admit_v2(owner);
+
+    let mut auth = McpAuthManager::new(1);
+    auth.register_full_session("sess-abandon", "http-test-client", "tok-abandon");
+    let backend = Arc::new(StandardHostBackend::new(std::process::id()));
+    let engine = Arc::new(McpServerEngine::new(
+        Arc::clone(&lifecycle),
+        auth,
+        backend,
+    ));
+    let server = McpHttpServerHandle::start(
+        "127.0.0.1:0",
+        Arc::clone(&engine),
+        "sess-abandon".to_string(),
+        "tok-abandon".to_string(),
+        true,
+    )
+    .expect("start ephemeral HTTP MCP server");
+    let addr = server.local_addr();
+
+    let rpc = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "simoder_get_service_info",
+            "arguments": {}
+        }
+    })
+    .to_string();
+    let req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer tok-abandon\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rpc}",
+        rpc.len()
+    );
+
+    // A second client writes its frames and closes every socket without reading the response.
+    for _ in 0..3 {
+        let mut stream = TcpStream::connect(addr).expect("connect for the abandoned request");
+        stream
+            .write_all(req.as_bytes())
+            .expect("write the abandoned request");
+        stream.flush().expect("flush the abandoned request");
+        drop(stream);
+    }
+
+    let (status, body) = send_http(addr, &req);
+    assert_eq!(
+        status, 200,
+        "an abandoned request must not block a later client"
+    );
+    let response: JsonValue = serde_json::from_str(&body).expect("valid JSON-RPC response");
+    assert_eq!(response["result"]["isError"], false);
+
+    server.stop();
+}

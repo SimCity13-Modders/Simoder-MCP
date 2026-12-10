@@ -744,110 +744,63 @@
             break;
 
         case "inspect-ui-tree":
-            var uiMgr = window.gUIManager || (window.scrui && window.scrui.gUIManager);
-            if (!uiMgr) {
-                throw new Error("scrui.gUIManager is not ready.");
+            // Bounded DOM traversal. The scrui gUIManager control walk called native getters for
+            // every control and blocked the game thread past its eval window, so the response never
+            // left the process (`MiamiCenter/Simoder-DevTools-MCP#9`). document traversal stays
+            // bounded and exposes the same tree as the UI Inspector's `get_dom_tree`.
+            if (!window.document || typeof window.document.querySelector !== "function") {
+                throw new Error("DOM querySelector is unavailable.");
             }
-            var rootCtrl = null;
-            if (packet.controlId !== undefined && packet.controlId !== null) {
-                if (typeof uiMgr.FindControlByID !== "function") {
-                    throw new Error("gUIManager.FindControlByID is unavailable.");
-                }
-                rootCtrl = uiMgr.FindControlByID(Number(packet.controlId));
-                if (!rootCtrl) {
-                    throw new Error("Control ID " + String(packet.controlId) + " was not found.");
-                }
-            } else if (typeof uiMgr.GetRootWindow === "function") {
-                rootCtrl = uiMgr.GetRootWindow();
-            } else if (typeof uiMgr.GetRootLayout === "function") {
-                rootCtrl = uiMgr.GetRootLayout();
+            var itRoot = window.document.querySelector("body");
+            if (!itRoot) {
+                throw new Error("document.body is unavailable.");
             }
-            if (!rootCtrl) {
-                throw new Error("No root UI control is available.");
-            }
-            var maxDepth = Math.max(0, Math.min(8, Number(packet.maxDepth !== undefined ? packet.maxDepth : 3)));
-            var visibleOnly = packet.visibleOnly !== false;
-            var maxNodes = Math.max(1, Math.min(300, Number(packet.maxNodes !== undefined ? packet.maxNodes : 120)));
-            var uiNodes = [];
-            var treeTruncated = false;
-            var boxRect = function (el) {
-                if (!el || typeof el.getBoundingClientRect !== "function") { return null; }
-                var b = el.getBoundingClientRect();
-                return {
-                    left: Math.round(b.left),
-                    top: Math.round(b.top),
-                    width: Math.round(b.width),
-                    height: Math.round(b.height),
-                    right: Math.round(b.right),
-                    bottom: Math.round(b.bottom)
+            var itMaxDepth = Math.max(1, Math.min(8, Number(packet.maxDepth !== undefined ? packet.maxDepth : 3)));
+            var itMaxNodes = Math.max(1, Math.min(300, Number(packet.maxNodes !== undefined ? packet.maxNodes : 120)));
+            var itVisibleOnly = packet.visibleOnly !== false;
+            var itVisited = 0;
+            var itTruncated = false;
+            var itWalk = function (node, depth) {
+                if (!node || node.nodeType !== 1) { return null; }
+                if (itVisited >= itMaxNodes) { itTruncated = true; return null; }
+                var itRect = typeof node.getBoundingClientRect === "function" ? node.getBoundingClientRect() : null;
+                var itVisible = itRect ? (itRect.width > 0 && itRect.height > 0) : true;
+                if (itVisibleOnly && !itVisible) { return null; }
+                itVisited += 1;
+                var itText = String(node.textContent || "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "").slice(0, 120);
+                var itEntry = {
+                    tag: String(node.tagName || "").toLowerCase(),
+                    id: String(node.id || ""),
+                    className: typeof node.className === "string" ? node.className : "",
+                    visible: itVisible,
+                    text: itText,
+                    rect: itRect ? {
+                        left: Math.round(itRect.left),
+                        top: Math.round(itRect.top),
+                        width: Math.round(itRect.width),
+                        height: Math.round(itRect.height)
+                    } : null,
+                    childCount: node.children ? node.children.length : 0,
+                    children: []
                 };
-            };
-            var walkCtrl = function (ctrl, depth) {
-                if (!ctrl) { return; }
-                if (uiNodes.length >= maxNodes) {
-                    treeTruncated = true;
-                    return;
-                }
-                var isVis = typeof ctrl.GetAbsoluteVisibility === "function" ? !!ctrl.GetAbsoluteVisibility() : (ctrl.mIsVisible !== false);
-                if (visibleOnly && !isVis) {
-                    return;
-                }
-                var absPos = null;
-                if (typeof ctrl.GetAbsolutePosition === "function") {
-                    try { absPos = ctrl.GetAbsolutePosition(); } catch (_e) {}
-                }
-                var txt = "";
-                if (ctrl.mTextElement && ctrl.mTextElement.textContent) {
-                    txt = String(ctrl.mTextElement.textContent).replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "").slice(0, 120);
-                } else if (ctrl.mRootElement && ctrl.mRootElement.textContent) {
-                    txt = String(ctrl.mRootElement.textContent).replace(/\s+/g, " ").replace(/^\s+|\s+$/g, "").slice(0, 120);
-                }
-                var styleCopy = null;
-                if (ctrl.mStyleList && ctrl.mStyleList.length) {
-                    styleCopy = [];
-                    for (var si = 0; si < ctrl.mStyleList.length && si < 8; si++) {
-                        styleCopy.push(ctrl.mStyleList[si]);
+                if (depth < itMaxDepth && node.children) {
+                    for (var iti = 0; iti < node.children.length && itVisited < itMaxNodes; iti++) {
+                        var itChild = itWalk(node.children[iti], depth + 1);
+                        if (itChild) { itEntry.children.push(itChild); }
                     }
                 }
-                uiNodes.push({
-                    depth: depth,
-                    controlId: ctrl.mControlID || null,
-                    parentId: ctrl.mParentControl ? (ctrl.mParentControl.mControlID || null) : null,
-                    visible: isVis,
-                    left: ctrl.mLeft !== undefined ? ctrl.mLeft : null,
-                    top: ctrl.mTop !== undefined ? ctrl.mTop : null,
-                    width: ctrl.mWidth !== undefined ? ctrl.mWidth : null,
-                    height: ctrl.mHeight !== undefined ? ctrl.mHeight : null,
-                    absX: absPos && absPos.length >= 2 ? absPos[0] : null,
-                    absY: absPos && absPos.length >= 2 ? absPos[1] : null,
-                    hPin: ctrl.mHorizontalPinType !== undefined ? ctrl.mHorizontalPinType : null,
-                    vPin: ctrl.mVerticalPinType !== undefined ? ctrl.mVerticalPinType : null,
-                    drawableType: ctrl.mDrawableType !== undefined ? ctrl.mDrawableType : null,
-                    styleList: styleCopy,
-                    blurBackground: !!ctrl.mBlurBackground,
-                    className: ctrl.mRootElement ? String(ctrl.mRootElement.className || "") : "",
-                    overflow: (ctrl.mRootElement && ctrl.mRootElement.style) ? String(ctrl.mRootElement.style.overflow || "") : "",
-                    rect: boxRect(ctrl.mRootElement),
-                    text: txt,
-                    childCount: ctrl.mChildren ? ctrl.mChildren.length : 0
-                });
-                if (depth < maxDepth && ctrl.mChildren && ctrl.mChildren.length) {
-                    for (var ci = 0; ci < ctrl.mChildren.length; ci++) {
-                        walkCtrl(ctrl.mChildren[ci], depth + 1);
-                        if (treeTruncated) { break; }
-                    }
-                }
+                return itEntry;
             };
-            walkCtrl(rootCtrl, 0);
+            var itTree = itWalk(itRoot, 0);
             result = {
                 viewport: {
                     width: window.innerWidth || 0,
                     height: window.innerHeight || 0
                 },
-                rootControlId: rootCtrl.mControlID || null,
-                nodeCount: uiNodes.length,
-                truncated: treeTruncated,
-                nodes: uiNodes
+                rootSelector: "body",
+                nodeCount: itVisited,
+                truncated: itTruncated,
+                tree: itTree
             };
             break;
 

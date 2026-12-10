@@ -41,6 +41,12 @@ pub(crate) type DebugToolOverlayFn =
     Arc<dyn Fn(Option<u32>, Option<u32>) -> Result<JsonValue, String> + Send + Sync>;
 pub(super) const ROUTER_TIMEOUT_MS: u32 = 8_000;
 
+/// How long one request waits for another request's owning-thread operation before it is refused.
+///
+/// The wait is bounded so a second client can never hold its HTTP connection behind a slow or stuck
+/// game-thread read (`MiamiCenter/Simoder-DevTools-MCP#9`).
+const SESSION_LOCK_TIMEOUT: Duration = Duration::from_millis(2_000);
+
 struct CachedCapture {
     capture_id: String,
     hwnd: usize,
@@ -92,6 +98,23 @@ impl LiveHostBackend {
             capture_seq: AtomicU64::new(1),
             last_capture: Mutex::new(None),
         }
+    }
+
+    /// Acquire the single owning-thread operation slot within [`SESSION_LOCK_TIMEOUT`].
+    ///
+    /// Every live game read runs on the game's owning thread, so at most one runs at a time. A
+    /// blocking acquire would hold this request's HTTP connection until the other operation finishes
+    /// — or forever when the game thread is busy. Refusing after a bounded wait keeps the transport
+    /// responsive and returns a structured, retryable refusal instead
+    /// (`MiamiCenter/Simoder-DevTools-MCP#9`).
+    pub(super) fn lock_session(&self) -> Result<parking_lot::MutexGuard<'_, ()>, McpToolError> {
+        self.session_mutex
+            .try_lock_for(SESSION_LOCK_TIMEOUT)
+            .ok_or_else(|| {
+                McpToolError::public(
+                    "The game's owning thread is busy with another MCP operation (owning_thread_busy); inspect state and retry",
+                )
+            })
     }
 
     /// Attach the negotiated loader lifecycle callback.
@@ -187,7 +210,7 @@ impl LiveHostBackend {
 
 impl HostDispatchProvider for LiveHostBackend {
     fn native_session(&self, request: NativeSessionRequest) -> Result<JsonValue, McpToolError> {
-        let _guard = self.session_mutex.lock();
+        let _guard = self.lock_session()?;
         execute_native_session(
             self.js_bridge.as_ref(),
             self.game_pid,
@@ -309,7 +332,7 @@ impl HostDispatchProvider for LiveHostBackend {
         region_name: Option<&str>,
         city_name: Option<&str>,
     ) -> Result<JsonValue, McpToolError> {
-        let _guard = self.session_mutex.lock();
+        let _guard = self.lock_session()?;
         let regions = eval_router_op(self.js_bridge.as_ref(), json!({"op":"regions"}), ROUTER_TIMEOUT_MS)?;
         let latest = if matches!(mode, LaunchMode::Continue) {
             let result = eval_router_op(self.js_bridge.as_ref(), json!({"op":"eval-ui-bridge", "method":"RequestGameData", "verb":"LatestBox"}), ROUTER_TIMEOUT_MS)?;
@@ -395,6 +418,7 @@ impl HostDispatchProvider for LiveHostBackend {
     }
 
     fn capture_window(&self, target: &str) -> Result<(JsonValue, String), McpToolError> {
+        let _guard = self.lock_session()?;
         self.capture_live_window_impl(target)
     }
 
@@ -809,7 +833,7 @@ impl HostDispatchProvider for LiveHostBackend {
     }
 
     fn get_bridge_telemetry(&self, channel: Option<&str>) -> Result<JsonValue, McpToolError> {
-        let _guard = self.session_mutex.lock();
+        let _guard = self.lock_session()?;
         let result = eval_router_op(
             self.js_bridge.as_ref(),
             json!({ "op": "bridge-telemetry", "channel": channel }),
@@ -823,7 +847,7 @@ impl HostDispatchProvider for LiveHostBackend {
     }
 
     fn eval_ui_bridge(&self, method: &str, verb: &str) -> Result<JsonValue, McpToolError> {
-        let _guard = self.session_mutex.lock();
+        let _guard = self.lock_session()?;
         let res = eval_router_op(
             self.js_bridge.as_ref(),
             json!({
@@ -1017,5 +1041,17 @@ mod loader_bridge_tests {
         assert_eq!(result["result"]["selectableVerified"], false);
         assert_eq!(result["result"]["category"], 7);
         assert_eq!(result["result"]["uiCategory"], 9);
+    }
+
+    /// @summary A second owning-thread request is refused after a bounded wait instead of hanging.
+    #[test]
+    fn session_lock_refuses_a_second_client_after_a_bounded_wait() {
+        let backend = LiveHostBackend::new(1, None);
+        let held = backend.session_mutex.lock();
+        let started = Instant::now();
+        assert!(backend.lock_session().is_err());
+        assert!(started.elapsed() >= SESSION_LOCK_TIMEOUT);
+        drop(held);
+        assert!(backend.lock_session().is_ok());
     }
 }

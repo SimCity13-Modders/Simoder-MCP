@@ -142,7 +142,10 @@ fn accept_loop(
             Ok((mut stream, _peer)) => {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                // A response can be large (the scrui UI tree is the largest one); a 5 s write cutoff
+                // truncated it and the client observed ECONNRESET although the tool had run
+                // (`MiamiCenter/Simoder-DevTools-MCP#9`).
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
                 let acquired = active_connections.try_update(
                     Ordering::AcqRel,
                     Ordering::Acquire,
@@ -408,7 +411,22 @@ fn handle_connection(
                 return;
             };
 
-            match engine.handle_raw_frame(body_str, session_id, token) {
+            // A dispatch that panics unwinds the connection thread and drops the socket, which the
+            // client observes as ECONNRESET even though the request may have run. Catch it and answer
+            // with a structured error instead (`MiamiCenter/Simoder-DevTools-MCP#9`).
+            let dispatch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine.handle_raw_frame(body_str, session_id, token)
+            }));
+            let Ok(dispatched) = dispatch else {
+                write_jsonrpc_http_error(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    -32603,
+                    "MCP dispatch failed while the game thread was busy; inspect state and retry",
+                );
+                return;
+            };
+            match dispatched {
                 Ok(Some(response_json)) => {
                     let bytes = serde_json::to_vec(&response_json).unwrap_or_else(|_| b"{}".to_vec());
                     write_http_response(
