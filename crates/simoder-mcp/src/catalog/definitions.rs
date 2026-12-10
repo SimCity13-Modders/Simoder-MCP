@@ -182,7 +182,7 @@ impl BuiltinToolId {
                 ToolAnnotations::mutating(true, false),
             ),
             Self::SimCityStartSession => (
-                "Resolve Continue or Play to an exact claimed Sandbox city. An already-loaded target is confirmed; loading a different city is unavailable until SinglePlayer state can be verified.",
+                "Confirm or load an exact claimed Sandbox city. An already-loaded matching target is confirmed; otherwise the resolved city is loaded only from a confirmed offline main menu (phase=main_menu and offlineMode=true), by dispatching LoadCity. Any other phase or an online session is refused without dispatching a load.",
                 json!({"type": "object", "properties": {"mode": {"type": "string", "enum": ["Continue", "Play"]}, "regionName": {"type": ["string", "null"], "default": null}, "cityName": {"type": ["string", "null"], "default": null}}, "required": ["mode"]}),
                 ToolAnnotations::mutating(false, false),
             ),

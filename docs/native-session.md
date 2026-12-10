@@ -17,17 +17,20 @@ engine. Node.js is not needed to run these session operations.
 | `simcity_load_city` | Finalized loading with matching box ID, city UID and region ID |
 
 The current MCP server runs inside the game and cannot be called while the game
-is closed. Start the game normally first. `simcity_start_session` can resolve a
-unique requested Sandbox city and confirm it is already active; starting a
-different city is not yet implemented. Use native session observation to check
-the actual state. The embedded router's ABI and game-thread availability are
+is closed. Start the game normally first. `simcity_start_session` resolves a
+unique requested Sandbox city and confirms it when it is already active. A
+different city is loaded only from a confirmed offline main menu (`phase ==
+main_menu` and `offlineMode == true`); otherwise the call fails without
+dispatching a load. Use native session observation to check the actual state. The
+embedded router's ABI and game-thread availability are
 negotiated through the loader; missing capabilities return an error.
 
 The session observation includes `offlineMode` when the retail UI exposes a
 consistent numeric `mOfflineMode` on its global handler or launcher. Missing,
-invalid or conflicting flags yield `null`. This is a candidate mode signal,
-not yet a qualified authorization gate: live SinglePlayer and Multiplayer
-behavior and transitions still need verification on the installed build.
+invalid or conflicting flags yield `null`. This is a candidate mode signal used as
+a precondition before a cross-city load is dispatched, not an authorization gate:
+live SinglePlayer and Multiplayer behavior and transitions still need verification
+on the installed build.
 
 Read template keys rather than guessing them from names. Create a dedicated test
 region, select an unclaimed box from its returned metadata, claim it with an

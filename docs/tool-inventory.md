@@ -14,7 +14,7 @@ that the corresponding game effect works on a particular installation.
 | `simcity_build_road` | Builder router and input dispatch; reports unverified effect. |
 | `simcity_capture_window` | Win32 capture; GDI produced black in the tested game; foreground-screen fallback awaits runtime verification. |
 | `simcity_claim_city` | Native-session router, matching Sandbox region and unclaimed city required; effect not qualified in this run. |
-| `simcity_click` | Win32 input after recent matching capture; effect not qualified in this run. |
+| `simcity_click` | Win32 input; with `captureId` the point must match a recent capture, without it the point is posted to the window directly; effect not qualified in this run. |
 | `simcity_close_game` | Normal window close request; observed successful process exit, not a save confirmation. |
 | `simcity_confirm_stage` | Stage confirmation from a recent capture; not qualified in this run. |
 | `simcity_create_sandbox_region` | Native-session router; effect not qualified in this run. |

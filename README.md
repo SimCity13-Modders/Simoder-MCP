@@ -50,7 +50,7 @@ fully qualified.
 
 | Category | Tools |
 | --- | --- |
-| **Session & Lifecycle** | `simcity_get_startup_state`, `simcity_start_session`, `simcity_enter_game`, `simcity_confirm_stage`, `simcity_get_native_session`, `simcity_close_game`, `simcity_get_diagnostics` |
+| **Session & Lifecycle** | `simcity_get_startup_state`, `simcity_start_session`, `simcity_enter_game`, `simcity_confirm_stage`, `simcity_get_native_session`, `simcity_close_game`, `simcity_skip_intro`, `simcity_wait_for_stage`, `simcity_get_diagnostics` |
 | **Window & Input** | `simcity_capture_window`, `simcity_click`, `simcity_drag`, `simcity_send_key`, `simcity_inspect_ui_tree`, `simcity_query_ui_dom` |
 | **Regions, Cities & World** | `simcity_get_region_templates`, `simcity_get_regions`, `simcity_create_sandbox_region`, `simcity_get_region_details`, `simcity_claim_city`, `simcity_load_city`, `simcity_get_build_tools`, `simcity_assign_zone`, `simcity_build_road`, `simcity_place_building`, `simcity_get_world_units`, `simcity_get_world_unit`, `simcity_move_camera`, `simcity_select_tool` |
 | **Mods & Scripts** | `simoder_get_runtime_state`, `simoder_set_mod_enabled`, `simoder_get_logs`, `simoder_get_ui_state` |
@@ -60,8 +60,9 @@ With a v4 loader host, mod control changes the global setting and the runtime
 snapshot includes loader state and available script generations. Region overrides
 and asynchronous initialization affect the effective result. Component snapshots
 are collected separately, so a fresh observation is not an atomic transaction.
-Older hosts retain filesystem observations. Debug-tool overlay installation
-remains unavailable in the live backend. Bridge telemetry requires a compatible
+Older hosts retain filesystem observations. Debug-tool overlay installation requires
+a host v5 overlay capability; without one the live backend returns an explicit
+unavailable error. Bridge telemetry requires a compatible
 Base UI and reports its JavaScript wrapper coverage and dropped records; it does
 not observe calls that bypass those wrappers. Check
 `simoder_get_capabilities` before relying on a live integration.
