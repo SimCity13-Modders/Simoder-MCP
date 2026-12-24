@@ -2,7 +2,7 @@
 
 //! JSON-RPC 2.0 MCP protocol server engine (`initialize`, `notifications/initialized`,
 //! `tools/list`, `tools/call`) bound to the native module lifecycle, client authorization gate,
-//! and host dispatch provider (`Simoder-DevTools-MCP#1..#4`).
+//! and host dispatch provider.
 
 use std::sync::Arc;
 
@@ -11,11 +11,11 @@ use serde_json::{Value as JsonValue, json};
 use strum::VariantArray;
 
 use crate::abi::{NativeMcpLifecycle, SdHandle};
-use crate::auth::McpAuthManager;
+use crate::auth::{ExecutionPermit, McpAuthManager};
 use crate::catalog::BuiltinToolId;
 use crate::config::{
-    MAX_MCP_FRAME_BYTES, MCP_PROTOCOL_VERSION_2025_11_25, MCP_SERVER_INSTRUCTIONS,
-    MCP_SERVER_NAME, MCP_SERVER_VERSION,
+    MAX_MCP_FRAME_BYTES, MCP_PROTOCOL_VERSION_2025_11_25, MCP_SERVER_INSTRUCTIONS, MCP_SERVER_NAME,
+    MCP_SERVER_VERSION,
 };
 use crate::host::HostDispatchProvider;
 use crate::types::{CallToolResult, McpError, McpToolError, ToolDefinition};
@@ -35,13 +35,14 @@ impl Drop for ActiveCallGuard<'_> {
 /// Complete in-process MCP server engine hosted inside `simoder_mcp.dll`.
 ///
 /// Enforces:
-/// - **Lifecycle (`U4` / `#1`)**: Rejects all requests when no native generation is in `ModuleScopeState::Active`.
-/// - **Security (`U4` / `#3`)**: Verifies `session_id`, bearer `token`, runtime epoch, explicit agent consent,
+/// - **Lifecycle**: Rejects all requests when no native generation is in `ModuleScopeState::Active`.
+/// - **Security**: Verifies `session_id`, bearer `token`, runtime epoch, explicit agent consent,
 ///   and required `McpGrant` permissions before every `tools/list` or `tools/call`.
-/// - **Catalog & OpenSCP Extensions (`U4` / `#2`, `Simoder#12`)**: Merges the 38 built-in tools with any active
+/// - **Catalog & OpenSCP extensions**: Merges the built-in tools with any active
 ///   mod-registered tools from `Simoder`'s decoupled `HostToolRegistry`.
-/// - **Client Interoperability (`U4` / `#4`)**: Preserves exact JSON-RPC 2.0 wire envelopes, `32 MiB` frame cap,
-///   `4096`-byte public error truncation, and generic internal error masking.
+/// - **Client interoperability**: Preserves exact JSON-RPC 2.0 wire envelopes, the `32 MiB` request
+///   frame cap, the transport's `64 MiB` response framing bound, `4096`-byte public error truncation, and generic
+///   internal error masking.
 pub struct McpServerEngine {
     lifecycle: Arc<NativeMcpLifecycle>,
     auth: Mutex<McpAuthManager>,
@@ -75,12 +76,31 @@ impl McpServerEngine {
 
     /// Return the combined, alphabetically sorted list of built-in tools and active mod-registered tools.
     pub fn list_all_tools(&self) -> Vec<ToolDefinition> {
+        self.list_tools(|_| true, |_| true)
+    }
+
+    fn list_tools(
+        &self,
+        allows_builtin: impl Fn(BuiltinToolId) -> bool,
+        allows_external: impl Fn(&[String]) -> bool,
+    ) -> Vec<ToolDefinition> {
+        let routes = self.host.game_operation_routes();
         let mut tools: Vec<ToolDefinition> = BuiltinToolId::VARIANTS
             .iter()
+            .filter(|id| allows_builtin(**id))
+            .filter(|id| {
+                id.game_operation().is_none_or(|operation| {
+                    routes
+                        .as_ref()
+                        .is_none_or(|routes| routes.iter().any(|route| route == operation))
+                })
+            })
             .map(|id| id.definition())
             .collect();
         for ext in self.host.list_external_mod_tools() {
-            tools.push(ext.definition);
+            if allows_external(&ext.required_grants) {
+                tools.push(ext.definition);
+            }
         }
         tools.sort_by(|a, b| a.name.cmp(&b.name));
         tools
@@ -103,8 +123,8 @@ impl McpServerEngine {
         if trimmed.is_empty() {
             return Err(McpError::InvalidJson("empty EOF frame".into()));
         }
-        let req: JsonValue = serde_json::from_str(trimmed)
-            .map_err(|e| McpError::InvalidJson(e.to_string()))?;
+        let req: JsonValue =
+            serde_json::from_str(trimmed).map_err(|e| McpError::InvalidJson(e.to_string()))?;
         self.handle_jsonrpc(&req, session_id, raw_token)
     }
 
@@ -140,7 +160,9 @@ impl McpServerEngine {
         match method {
             "initialize" => {
                 // Verify client identity & basic session consent before completing handshake.
-                self.auth.lock().authorize_call(session_id, raw_token, &[])?;
+                self.auth
+                    .lock()
+                    .authorize_call(session_id, raw_token, &[])?;
                 let requested_version = params
                     .get("protocolVersion")
                     .and_then(JsonValue::as_str)
@@ -165,7 +187,9 @@ impl McpServerEngine {
                 })))
             }
             "ping" => {
-                self.auth.lock().authorize_call(session_id, raw_token, &[])?;
+                self.auth
+                    .lock()
+                    .authorize_call(session_id, raw_token, &[])?;
                 Ok(Some(json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -173,7 +197,9 @@ impl McpServerEngine {
                 })))
             }
             "resources/list" => {
-                self.auth.lock().authorize_call(session_id, raw_token, &[])?;
+                self.auth
+                    .lock()
+                    .authorize_call(session_id, raw_token, &[])?;
                 Ok(Some(json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -183,7 +209,9 @@ impl McpServerEngine {
                 })))
             }
             "resources/templates/list" => {
-                self.auth.lock().authorize_call(session_id, raw_token, &[])?;
+                self.auth
+                    .lock()
+                    .authorize_call(session_id, raw_token, &[])?;
                 Ok(Some(json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -193,7 +221,9 @@ impl McpServerEngine {
                 })))
             }
             "prompts/list" => {
-                self.auth.lock().authorize_call(session_id, raw_token, &[])?;
+                self.auth
+                    .lock()
+                    .authorize_call(session_id, raw_token, &[])?;
                 Ok(Some(json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -204,8 +234,16 @@ impl McpServerEngine {
             }
             "tools/list" => {
                 // Anonymous catalog listing is forbidden (`ADR 0001`).
-                self.auth.lock().authorize_call(session_id, raw_token, &[])?;
-                let tools = self.list_all_tools();
+                let grants = self
+                    .auth
+                    .lock()
+                    .authorize_call(session_id, raw_token, &[])?
+                    .grants
+                    .clone();
+                let tools = self.list_tools(
+                    |id| grants.contains(id.required_grant().as_str()),
+                    |required| required.iter().all(|grant| grants.contains(grant)),
+                );
                 Ok(Some(json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -228,7 +266,8 @@ impl McpServerEngine {
                 let empty_args = json!({});
                 let arguments = params.get("arguments").unwrap_or(&empty_args);
 
-                let call_result = self.dispatch_tool_call(tool_name, arguments, session_id, raw_token);
+                let call_result =
+                    self.dispatch_tool_call(tool_name, arguments, session_id, raw_token, owner);
                 Ok(Some(json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -252,23 +291,31 @@ impl McpServerEngine {
         arguments: &JsonValue,
         session_id: &str,
         raw_token: &str,
+        owner: SdHandle,
     ) -> CallToolResult {
         // 1. Check if it is a built-in tool.
         if let Ok(builtin) = tool_name.parse::<BuiltinToolId>() {
             let req_grant = vec![builtin.required_grant().as_str().to_string()];
             let auth_result = {
                 let auth = self.auth.lock();
-                auth.authorize_call(session_id, raw_token, &req_grant).map(|_| ())
+                auth.authorize_execution(session_id, raw_token, &req_grant)
             };
-            if let Err(auth_err) = auth_result {
-                self.host.log_event(
-                    "warn",
-                    "simoder-mcp",
-                    &format!("tools/call '{tool_name}' denied: {auth_err}"),
-                );
-                return CallToolResult::error(tool_name, &McpToolError::public(auth_err.to_string()));
-            }
-            return match builtin.execute(arguments, self.host.as_ref()) {
+            let session = match auth_result {
+                Ok(session) => session,
+                Err(auth_err) => {
+                    self.host.log_event(
+                        "warn",
+                        "simoder-mcp",
+                        &format!("tools/call '{tool_name}' denied: {auth_err}"),
+                    );
+                    return CallToolResult::error(
+                        tool_name,
+                        &McpToolError::public(auth_err.to_string()),
+                    );
+                }
+            };
+            let permit = ExecutionPermit::new(owner, &self.lifecycle, &self.auth, session);
+            return match builtin.execute_authorized(arguments, self.host.as_ref(), Some(&permit)) {
                 Ok(ok_res) => {
                     self.host.log_event(
                         "info",
@@ -317,7 +364,8 @@ impl McpServerEngine {
         };
         let auth_result = {
             let auth = self.auth.lock();
-            auth.authorize_call(session_id, raw_token, &ext.required_grants).map(|_| ())
+            auth.authorize_call(session_id, raw_token, &ext.required_grants)
+                .map(|_| ())
         };
         if let Err(auth_err) = auth_result {
             self.host.log_event(

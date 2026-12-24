@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Clean-prefix installation, atomic upgrade, leftover legacy `.exe` elimination,
-//! and transactional rollback for the native `mods/simoder.devtools/` package (`U5`: `Simoder-DevTools#1`, `#2`).
+//! and transactional rollback for the native `mods/simoder.devtools/` package.
 //!
 //! Ensures the installed developer mod package contains only the approved native mod `.dll`
 //! (`simoder_mcp.dll`), `mod.toml`, and optional authoring tools, with zero legacy `.NET`
@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Relative paths of retired legacy `.NET` executables and folders that must never remain in a `U5` native mod installation.
+use crate::config::MCP_NATIVE_MOD_ID;
+
+/// Relative paths of retired legacy `.NET` executables and folders that must never remain in a native mod installation.
 pub const RETIRED_LEGACY_SERVICE_PATHS: &[&str] = &[
     "Broker/Simoder.DevBridge.exe",
     "Broker/Simoder.DevBridge.dll",
@@ -36,7 +38,7 @@ kind = "developer-mod"
 hostAbiVersion = 2
 
 [metadata]
-id = "simoder.devtools"
+id = "{MCP_NATIVE_MOD_ID}"
 name = "Simoder Developer Tools (Native MCP)"
 version = "{version}"
 author = "Simoder"
@@ -59,7 +61,7 @@ pub struct NativeDevToolPackageSpec {
     pub dll_bytes: Vec<u8>,
     /// Optional `config.toon` or mod configuration content.
     pub config_text: String,
-    /// Inject a simulated mid-upgrade write failure after staging to test atomic rollback (`Simoder-DevTools#2`).
+    /// Inject a simulated mid-upgrade write failure after staging to test atomic rollback.
     pub simulate_commit_failure: bool,
 }
 
@@ -74,11 +76,11 @@ pub struct PackageOperationReport {
     pub purged_legacy_paths: Vec<String>,
     /// Whether a mid-upgrade failure triggered an automatic rollback to the previous snapshot.
     pub rolled_back: bool,
-    /// Structured operation log lines preserved for auditing (`Simoder-DevTools#2`).
+    /// Structured operation log lines preserved for auditing.
     pub operation_logs: Vec<String>,
 }
 
-/// Transactional installer and upgrader for `mods/simoder.devtools/` (`U5`).
+/// Transactional installer and upgrader for `mods/simoder.devtools/`.
 pub struct NativeDevToolInstaller {
     mod_root: PathBuf,
 }
@@ -96,7 +98,7 @@ impl NativeDevToolInstaller {
         &self.mod_root
     }
 
-    /// Scan `mod_root` for any retired legacy `Broker/` or `MCP/` executables (`Simoder-DevTools#1`).
+    /// Scan `mod_root` for any retired legacy `Broker/` or `MCP/` executables.
     pub fn find_legacy_leftovers(&self) -> Vec<String> {
         RETIRED_LEGACY_SERVICE_PATHS
             .iter()
@@ -105,7 +107,7 @@ impl NativeDevToolInstaller {
             .collect()
     }
 
-    /// Perform a clean-prefix installation or transactional upgrade with automatic rollback on failure (`Simoder-DevTools#1`, `#2`).
+    /// Perform a clean-prefix installation or transactional upgrade with automatic rollback on failure.
     pub fn install_or_upgrade(
         &self,
         spec: &NativeDevToolPackageSpec,
@@ -173,7 +175,9 @@ impl NativeDevToolInstaller {
         // Write partial target then check simulated commit failure to verify rollback recovery.
         fs::copy(&staged_manifest, &manifest_path).map_err(|e| e.to_string())?;
         if spec.simulate_commit_failure {
-            logs.push("commit failure detected during upgrade; rolling back to previous snapshot".into());
+            logs.push(
+                "commit failure detected during upgrade; rolling back to previous snapshot".into(),
+            );
             let _ = fs::remove_dir_all(&staging_dir);
             if let (Some(prev_m), Some(prev_d)) = (backup_manifest, backup_dll) {
                 fs::write(&manifest_path, &prev_m).map_err(|e| e.to_string())?;
@@ -182,7 +186,8 @@ impl NativeDevToolInstaller {
                     fs::write(&config_path, prev_c).map_err(|e| e.to_string())?;
                 }
                 let restored_sha = hex::encode(Sha256::digest(&prev_d));
-                let restored_ver = extract_version_from_manifest(&prev_m).unwrap_or_else(|| "unknown".into());
+                let restored_ver =
+                    extract_version_from_manifest(&prev_m).unwrap_or_else(|| "unknown".into());
                 logs.push(format!(
                     "rollback completed cleanly: restored v{restored_ver} (sha256={restored_sha})"
                 ));
@@ -197,7 +202,9 @@ impl NativeDevToolInstaller {
                 let _ = fs::remove_file(&manifest_path);
                 let _ = fs::remove_file(&dll_path);
                 let _ = fs::remove_file(&config_path);
-                return Err("clean-prefix installation aborted and cleaned up on commit failure".into());
+                return Err(
+                    "clean-prefix installation aborted and cleaned up on commit failure".into(),
+                );
             }
         }
 

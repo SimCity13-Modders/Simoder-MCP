@@ -1,10 +1,10 @@
 # EAWebKit bridge telemetry
 
 `simoder_get_bridge_telemetry` reads the version 1 capture maintained by the
-active Simoder-Base UI through the existing game-thread JavaScript evaluator.
+active Simoder-Base UI through the named operation in Simoder semantic table v6.
 It requires a compatible Base UI in the current view. An older Base or a missing
 UI evaluator returns an error; no synthetic values are substituted. The
-`bridgeTelemetryTransportConfigured` capability describes the evaluator only,
+`bridgeTelemetryTransportConfigured` capability reports the connection to the named host callback,
 not whether the active view has installed the capture hooks.
 
 The returned `scope` is `eawebkit-javascript-wrappers`. Hook flags report which

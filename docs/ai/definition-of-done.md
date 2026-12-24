@@ -1,6 +1,6 @@
 # Simoder-DevTools-MCP Rust Definition of Done (DoD)
 
-Extends the base workspace standard ([definition-of-done.md](../../../.agents/plugins/simcity-ecosystem/skills/simoder-audit/references/definition-of-done.md)) for the target **Rust** stack of `Simoder-DevTools-MCP`.
+Extends the workspace Simoder audit Definition of Done for the target **Rust** stack of `Simoder-DevTools-MCP`.
 
 ---
 
@@ -17,15 +17,18 @@ Extends the base workspace standard ([definition-of-done.md](../../../.agents/pl
 
 3. **Ownership Boundary & YAGNI**
    - Preserve exact DevTools/MCP sibling contracts without embedding native DLL injection (`Simoder`), author SDK code (`Simoder-SDK`), or game mod hooks inside `Simoder-DevTools-MCP`.
+   - The MCP server owns transport, authentication/grants, tool cataloging and error mapping. Named game operations and low-level host primitives belong in Simoder; do not duplicate those operations or general mod APIs here. Use the lower-layer contract and report a missing capability to the Orchestrator.
    - Implement only approved MCP tools/resources and session capabilities (no speculative transports, unused config switches, or premature multi-layer frameworks).
-   - Keep module layout clean and cohesive (avoid both > ~600-line monoliths and unnecessary micro-files < ~150 lines).
+   - Keep module layout clean and cohesive: no master files/functions mixing unrelated responsibilities; avoid both > ~600-line monoliths and unnecessary micro-files < ~150 lines. Every function has idiomatic Rustdoc with purpose and relevant parameters/returns/errors.
 
 4. **Rustdoc & Verification Gate**
    - Document Rust items with idiomatic Rustdoc (`//!`/`///`), zero `TODO`/`FIXME` placeholders.
-   - Verify with offline builds/tests (`cargo test`, `cargo clippy --all-targets` if available, `cargo doc --no-deps`) plus contract/integration tests covering invalid IPC/auth rejection.
+   - Verify with offline builds/tests (`cargo test`, `cargo clippy --all-targets` if available, `cargo doc --no-deps`) plus contract/integration tests covering invalid IPC/auth rejection and measurable performance evidence for hot paths.
 
 ---
 
-## `SHOULD` (Non-Blocking) & Stop-Line
+## `SHOULD`, Findings & Stop-Line
 
-- Non-blocking readability or micro-refactor notes are classified as `SHOULD`. Once all `MUST` criteria pass, stop rather than over-engineering or refactoring working code without user approval.
+- Readability or micro-refactor notes are `SHOULD` findings. Each must be fixed, deferred with rationale/owner/re-evaluation trigger accepted by the auditor and Orchestrator, or rejected with evidence by the auditor; none is silently ignored.
+- An independent nonauthor audit is required before acceptance. The implementer may rebut findings with evidence; the auditor decides validity/class and re-audits substantive fixes.
+- Once all `MUST` findings are fixed or explicitly excepted by the Product Owner and every `SHOULD` has a disposition, stop rather than over-engineering working code.

@@ -1,26 +1,16 @@
-//! Comprehensive integration tests for `simoder-mcp` (`[Rust-6]` / `U4` / `U5`):
-//! - Native Module `ABI v2` lifecycle (`SimoderModule_QueryV2`..`DrainV2`, single-owner guard,
-//!   no callable MCP when stopped/quiesced, `SD_BUSY` drain retention) (`Simoder-DevTools-MCP#1`),
-//! - Tool catalog parity + `Simoder-OpenSCP` extensions (`simoder_unlock_debug_tools`,
-//!   `simoder_get_bridge_telemetry`, `simoder_inspect_sldelta`, `simoder_eval_ui_bridge`)
-//!   + decoupled mod tool extensions (`ADR-004`) (`Simoder-DevTools-MCP#2`, `Simoder#12`),
-//! - Client identity, explicit agent consent, permission grants, epoch freshness, and live
-//!   revocation without side effects (`Simoder-DevTools-MCP#3`),
+//! Comprehensive integration tests for `simoder-mcp`:
+//! - Tool catalog parity, `Simoder-OpenSCP` extensions and decoupled mod tool extensions (`ADR-004`),
+//! - Client identity, explicit agent consent, permission grants, epoch freshness, and live revocation,
 //! - JSON-RPC 2.0 wire interoperability, `4096`-byte native error truncation, generic internal
-//!   error masking, `32 MiB` frame guard, and partial/unknown mutation handling (`Simoder-DevTools-MCP#4`),
-//! - `U5` clean-prefix installation, legacy `.exe` removal, atomic upgrade, and rollback (`Simoder-DevTools#1`, `#2`).
+//!   error masking, `32 MiB` frame guard, and partial/unknown mutation handling.
 
-use std::fs;
 use std::sync::Arc;
 
 use serde_json::{Value as JsonValue, json};
 use simoder_mcp::{
     BackendSimulationMode, BuiltinToolId, ExternalModTool, MAX_MCP_ERROR_MESSAGE_BYTES,
-    MAX_MCP_FRAME_BYTES, McpAuthManager, McpError, McpGrant, McpServerEngine, ModuleScopeState,
-    NATIVE_MCP_DLL_FILENAME, NativeDevToolInstaller, NativeDevToolPackageSpec, NativeMcpLifecycle,
-    RETIRED_LEGACY_SERVICE_PATHS, SD_CONTRACT_SHA256_HEX, SD_U2A_HOST_VERSION, SdHandle,
-    SdHostApiV2, SdModuleDescriptorV2, SdResult, StandardHostBackend, ToolAnnotations,
-    ToolDefinition,
+    MAX_MCP_FRAME_BYTES, McpAuthManager, McpError, McpGrant, McpServerEngine, NativeMcpLifecycle,
+    SdHandle, SdHostApiV2, SdResult, StandardHostBackend, ToolAnnotations, ToolDefinition,
 };
 use strum::VariantArray;
 
@@ -33,105 +23,22 @@ fn create_admitted_engine() -> (McpServerEngine, Arc<StandardHostBackend>, SdHan
     let host_api = SdHostApiV2::new(owner);
     assert_eq!(lifecycle.prepare_v2(&host_api), SdResult::Ok);
     assert_eq!(lifecycle.admit_v2(owner), SdResult::Ok);
-
     let mut auth = McpAuthManager::new(1);
     auth.register_full_session("sess-1", "antigravity-client", "secret-token-1");
-
     let backend = Arc::new(StandardHostBackend::new(51960));
     let engine = McpServerEngine::new(lifecycle, auth, Arc::clone(&backend) as _);
     (engine, backend, owner)
 }
 
 #[test]
-fn u4_issue1_native_mod_abi_v2_enforces_single_owner_and_blocks_mcp_when_stopped_or_quiesced() {
-    let lifecycle = Arc::new(NativeMcpLifecycle::new());
-
-    // 1. QueryV2 validates host version 2 and populates exact canonical SD_CONTRACT_SHA256_HEX.
-    let mut desc = SdModuleDescriptorV2::new_for_query();
-    assert_eq!(lifecycle.query_v2(1, &mut desc), SdResult::Version);
-    assert_eq!(
-        lifecycle.query_v2(SD_U2A_HOST_VERSION, &mut desc),
-        SdResult::Ok
-    );
-    assert_eq!(hex::encode(desc.contract_sha256), SD_CONTRACT_SHA256_HEX);
-
-    let mut auth = McpAuthManager::new(1);
-    auth.register_full_session("sess-1", "codex-client", "tok-1");
-    let backend = Arc::new(StandardHostBackend::new(4242));
-    let engine = McpServerEngine::new(Arc::clone(&lifecycle), auth, backend);
-
-    // 2. Before PrepareV2 / AdmitV2 (or when game is not running), no MCP method is callable!
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {"protocolVersion": "2025-11-25"}
-    });
-    assert_eq!(
-        engine.handle_jsonrpc(&init_req, "sess-1", "tok-1"),
-        Err(McpError::ServiceUnavailable)
-    );
-
-    // 3. PrepareV2 stages generation (Prepared), still not callable until AdmitV2!
-    let owner1 = SdHandle {
-        slot: 1,
-        generation: 1,
-    };
-    assert_eq!(
-        lifecycle.prepare_v2(&SdHostApiV2::new(owner1)),
-        SdResult::Ok
-    );
-    assert_eq!(
-        lifecycle.state_of(owner1),
-        Some(ModuleScopeState::Prepared)
-    );
-    assert_eq!(
-        engine.handle_jsonrpc(&init_req, "sess-1", "tok-1"),
-        Err(McpError::ServiceUnavailable)
-    );
-
-    // Duplicate non-drained PrepareV2 is rejected with Conflict (single owner rule).
-    let owner2 = SdHandle {
-        slot: 2,
-        generation: 2,
-    };
-    assert_eq!(
-        lifecycle.prepare_v2(&SdHostApiV2::new(owner2)),
-        SdResult::Conflict
-    );
-
-    // 4. AdmitV2 activates the MCP service.
-    assert_eq!(lifecycle.admit_v2(owner1), SdResult::Ok);
-    assert_eq!(lifecycle.active_owner(), Some(owner1));
-    let init_resp = engine
-        .handle_jsonrpc(&init_req, "sess-1", "tok-1")
-        .unwrap()
-        .unwrap();
-    assert_eq!(init_resp["result"]["serverInfo"]["name"], "simoder-mcp");
-
-    // 5. QuiesceV2 immediately stops MCP admission; DrainV2 while in-flight returns Busy.
-    lifecycle.set_in_flight_for_test(owner1, 1);
-    assert_eq!(lifecycle.quiesce_v2(owner1), SdResult::Ok);
-    assert_eq!(
-        engine.handle_jsonrpc(&init_req, "sess-1", "tok-1"),
-        Err(McpError::ServiceUnavailable)
-    );
-    assert_eq!(lifecycle.drain_v2(owner1), SdResult::Busy);
-
-    lifecycle.set_in_flight_for_test(owner1, 0);
-    assert_eq!(lifecycle.drain_v2(owner1), SdResult::Ok);
-    assert_eq!(lifecycle.state_of(owner1), Some(ModuleScopeState::Drained));
-}
-
-#[test]
 fn u4_issue2_and_issue4_catalog_openscp_extensions_decoupled_mod_tools_and_error_boundaries() {
     let (engine, backend, _owner) = create_admitted_engine();
 
-    // 1. Register a decoupled mod tool ("dawid.traffic.analyze_avenues") on the host.
+    // 1. Register a decoupled mod tool ("example.traffic.analyze_avenues") on the host.
     backend
         .register_mod_tool(
             ExternalModTool {
-                owner_mod_id: "dawid.traffic".into(),
+                owner_mod_id: "example.traffic".into(),
                 owner_generation: 7,
                 definition: ToolDefinition {
                     name: "analyze_avenues".into(),
@@ -155,7 +62,7 @@ fn u4_issue2_and_issue4_catalog_openscp_extensions_decoupled_mod_tools_and_error
         auth.grant_permission("sess-1", "mod.traffic.read");
     });
 
-    // 2. tools/list returns all 42 built-in tools + 1 decoupled mod tool = 43 tools sorted alphabetically.
+    // 2. tools/list returns the built-in tools and one decoupled mod tool sorted alphabetically.
     let list_resp = engine
         .handle_jsonrpc(
             &json!({"jsonrpc": "2.0", "id": 2, "method":"tools/list","params":{}}),
@@ -165,11 +72,21 @@ fn u4_issue2_and_issue4_catalog_openscp_extensions_decoupled_mod_tools_and_error
         .unwrap()
         .unwrap();
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(BuiltinToolId::VARIANTS.len(), 42);
+    assert_eq!(BuiltinToolId::VARIANTS.len(), 49);
+    assert!(!tools.iter().any(|t| t["name"] == "simcity_send_key"));
+    assert!(!tools.iter().any(|t| t["name"] == "simcity_confirm_stage"));
     assert_eq!(tools.len(), BuiltinToolId::VARIANTS.len() + 1);
     assert!(tools.iter().any(|t| t["name"] == "simcity_drag"));
-    assert!(tools.iter().any(|t| t["name"] == "simoder_unlock_debug_tools"));
-    assert!(tools.iter().any(|t| t["name"] == "simoder_get_bridge_telemetry"));
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "simoder_unlock_debug_tools")
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "simoder_get_bridge_telemetry")
+    );
     assert!(tools.iter().any(|t| t["name"] == "simoder_inspect_sldelta"));
     assert!(tools.iter().any(|t| t["name"] == "simcity_get_build_tools"));
     assert!(tools.iter().any(|t| t["name"] == "simcity_build_road"));
@@ -178,7 +95,41 @@ fn u4_issue2_and_issue4_catalog_openscp_extensions_decoupled_mod_tools_and_error
     assert!(tools.iter().any(|t| t["name"] == "simcity_inspect_ui_tree"));
     assert!(tools.iter().any(|t| t["name"] == "simcity_query_ui_dom"));
     assert!(tools.iter().any(|t| t["name"] == "simoder_get_ui_state"));
-    assert!(tools.iter().any(|t| t["name"] == "dawid.traffic.analyze_avenues"));
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "simcity_get_region_runtime")
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "simcity_get_region_metadata")
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "simoder_validate_region_mod")
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "simoder_get_mod_settings")
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "simoder_set_mod_settings")
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "simoder_reset_mod_settings")
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "example.traffic.analyze_avenues")
+    );
 
     // 3. Execute OpenSCP debug-tools unlock, bridge telemetry, and SLDelta v4 inspector tools.
     let unlock_resp = engine
@@ -242,7 +193,7 @@ fn u4_issue2_and_issue4_catalog_openscp_extensions_decoupled_mod_tools_and_error
                 "id": 5,
                 "method": "tools/call",
                 "params": {
-                    "name": "dawid.traffic.analyze_avenues",
+                    "name": "example.traffic.analyze_avenues",
                     "arguments": {"corridor": "main-street"}
                 }
             }),
@@ -257,7 +208,7 @@ fn u4_issue2_and_issue4_catalog_openscp_extensions_decoupled_mod_tools_and_error
         "main-street"
     );
 
-    assert_eq!(backend.revoke_mod_generation("dawid.traffic", 7), 1);
+    assert_eq!(backend.revoke_mod_generation("example.traffic", 7), 1);
     let stale_mod_call = engine
         .handle_jsonrpc(
             &json!({
@@ -265,7 +216,7 @@ fn u4_issue2_and_issue4_catalog_openscp_extensions_decoupled_mod_tools_and_error
                 "id": 6,
                 "method": "tools/call",
                 "params": {
-                    "name": "dawid.traffic.analyze_avenues",
+                    "name": "example.traffic.analyze_avenues",
                     "arguments": {"corridor": "main-street"}
                 }
             }),
@@ -326,9 +277,9 @@ fn u4_issue2_and_issue4_catalog_openscp_extensions_decoupled_mod_tools_and_error
         json!({"name": "simcity_get_build_tools", "arguments": {"category": "roads"}}),
         json!({"name": "simcity_select_tool", "arguments": {"toolId": 123456, "roadDrawType": "grid"}}),
         json!({"name": "simcity_move_camera", "arguments": {"x": 10.0, "y": 20.0, "z": 30.0, "rotate": 45.0}}),
-        json!({"name": "simcity_build_road", "arguments": {"drawType": "straight", "startX": 0.2, "startY": 0.5, "endX": 0.8, "endY": 0.5}}),
-        json!({"name": "simcity_assign_zone", "arguments": {"zoneType": "residential", "startX": 0.3, "startY": 0.3, "endX": 0.7, "endY": 0.6}}),
-        json!({"name": "simcity_place_building", "arguments": {"toolId": 778899, "normalizedX": 0.5, "normalizedY": 0.5, "rotateSteps": 2}}),
+        json!({"name": "simcity_build_road", "arguments": {"drawType": "straight", "worldStartX": 280.0, "worldStartY": 0.5, "worldEndX": 315.5, "worldEndY": 0.5}}),
+        json!({"name": "simcity_assign_zone", "arguments": {"zoneType": "residential", "worldStartX": 0.3, "worldStartY": 0.3, "worldEndX": 0.7, "worldEndY": 0.6}}),
+        json!({"name": "simcity_place_building", "arguments": {"toolId": 778899, "worldX": 0.5, "worldY": 0.5, "rotateSteps": 2}}),
     ] {
         let resp = engine
             .handle_jsonrpc(
@@ -358,7 +309,9 @@ fn u4_issue2_and_issue4_catalog_openscp_extensions_decoupled_mod_tools_and_error
         .unwrap()
         .unwrap();
     assert_eq!(generic_err["result"]["isError"], true);
-    let generic_text = generic_err["result"]["content"][0]["text"].as_str().unwrap();
+    let generic_text = generic_err["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
     assert_eq!(
         generic_text,
         "An error occurred invoking 'simoder_get_game_modules'."
@@ -396,7 +349,8 @@ fn u4_issue2_and_issue4_catalog_openscp_extensions_decoupled_mod_tools_and_error
 }
 
 #[test]
-fn u4_issue3_enforces_consent_required_grants_live_revocation_and_epoch_expiration_without_side_effects() {
+fn u4_issue3_enforces_consent_required_grants_live_revocation_and_epoch_expiration_without_side_effects()
+ {
     let (engine, backend, _owner) = create_admitted_engine();
 
     // Provision a client session with only `session.read` (no `session.mutate` or `memory.analysis`).
@@ -512,63 +466,83 @@ fn u4_issue3_enforces_consent_required_grants_live_revocation_and_epoch_expirati
     assert!(backend.take_recorded_calls().is_empty());
 }
 
+/// `simcity_get_diagnostics` is read-only and carries the bounded region-load diagnostics ring;
+/// it needs only `session.read` (never `session.mutate`) and returns the documented contract fields.
 #[test]
-fn u5_issue1_and_issue2_installer_purges_legacy_exes_stages_clean_native_mod_and_rolls_back_on_failure() {
-    let temp = tempfile::tempdir().unwrap();
-    let mod_root = temp.path().join("mods").join("simoder.devtools");
+fn diagnostics_surface_is_read_only_and_exposes_the_region_load_ring() {
+    let (engine, backend, _owner) = create_admitted_engine();
+    engine.with_auth_mut(|auth| {
+        auth.register_session(
+            "sess-diag",
+            "diagnostics-reader",
+            "tok-diag",
+            true,
+            vec![McpGrant::SessionRead.as_str().into()],
+        );
+    });
+    backend.take_recorded_calls();
 
-    // Seed retired legacy .NET executables (`Broker/Simoder.DevBridge.exe`, `MCP/Simoder.McpServer.exe`).
-    for &rel in RETIRED_LEGACY_SERVICE_PATHS {
-        let path = mod_root.join(rel);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, b"legacy-dotnet-binary").unwrap();
+    let reply = engine
+        .handle_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {"name": "simcity_get_diagnostics", "arguments": {}}
+            }),
+            "sess-diag",
+            "tok-diag",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let text = reply["result"]["content"][0]["text"]
+        .as_str()
+        .expect("diagnostics content text");
+    let payload: JsonValue = serde_json::from_str(text).expect("diagnostics JSON payload");
+    let region = &payload["regionLoadDiagnostics"];
+    assert_eq!(region["available"], true, "{payload}");
+    assert_eq!(region["capacity"], 32);
+    assert_eq!(region["count"], 1);
+    let entry = &region["entries"][0];
+    for field in [
+        "kind",
+        "reason",
+        "stage",
+        "regionId",
+        "cityUid",
+        "environment",
+        "code",
+        "resource",
+        "detail",
+        "line",
+        "sequence",
+    ] {
+        assert!(
+            entry.get(field).is_some(),
+            "regionLoadDiagnostics entry must expose {field}: {entry}"
+        );
     }
-
-    let installer = NativeDevToolInstaller::new(&mod_root);
-    assert_eq!(
-        installer.find_legacy_leftovers().len(),
-        RETIRED_LEGACY_SERVICE_PATHS.len()
+    assert_eq!(entry["kind"], "load-result");
+    assert_eq!(entry["reason"], "failed");
+    assert_eq!(entry["stage"], "load-result");
+    assert_eq!(entry["code"], "102");
+    assert_eq!(entry["environment"], "0xBF054698");
+    assert_eq!(entry["regionId"], 22);
+    assert_eq!(entry["cityUid"], 1026);
+    assert!(
+        entry["line"]
+            .as_str()
+            .is_some_and(|line| line.contains("stage=load-result") && line.contains("code=102")),
+        "{entry}"
     );
-
-    // 1. Clean installation of v0.2.0 purges all legacy .exe/.dll services and writes native `simoder_mcp.dll` + `mod.toml`.
-    let v020_spec = NativeDevToolPackageSpec {
-        version: "0.2.0".into(),
-        dll_bytes: b"native-simoder-mcp-dll-v020".to_vec(),
-        config_text: "port: 0\nbindAddress: 127.0.0.1\n".into(),
-        simulate_commit_failure: false,
-    };
-    let report1 = installer.install_or_upgrade(&v020_spec).unwrap();
-    assert_eq!(report1.active_version, "0.2.0");
-    assert_eq!(
-        report1.purged_legacy_paths.len(),
-        RETIRED_LEGACY_SERVICE_PATHS.len()
-    );
-    assert!(!report1.rolled_back);
-    assert!(installer.find_legacy_leftovers().is_empty());
-    assert!(mod_root.join(NATIVE_MCP_DLL_FILENAME).exists());
-    let manifest_v020 = fs::read_to_string(mod_root.join("mod.toml")).unwrap();
-    assert!(manifest_v020.contains("simoder.native-devtool"));
-    assert!(!manifest_v020.contains("Simoder.DevBridge.exe"));
-    assert!(!manifest_v020.contains("Simoder.McpServer.exe"));
-
-    // 2. Simulated failure during upgrade to v0.3.0 rolls back atomically to v0.2.0 (`Simoder-DevTools#2`).
-    let v030_failed_spec = NativeDevToolPackageSpec {
-        version: "0.3.0".into(),
-        dll_bytes: b"broken-upgrade-dll-v030".to_vec(),
-        config_text: "port: 9999\n".into(),
-        simulate_commit_failure: true,
-    };
-    let report2 = installer.install_or_upgrade(&v030_failed_spec).unwrap();
-    assert!(report2.rolled_back);
-    assert_eq!(report2.active_version, "0.2.0");
-    assert_eq!(report2.active_dll_sha256, report1.active_dll_sha256);
-    assert!(!report2.operation_logs.is_empty());
-    assert_eq!(
-        fs::read(mod_root.join(NATIVE_MCP_DLL_FILENAME)).unwrap(),
-        b"native-simoder-mcp-dll-v020"
+    assert!(
+        payload.get("lastCapture").is_some(),
+        "diagnostics keeps the existing lastCapture key: {payload}"
     );
     assert_eq!(
-        fs::read_to_string(mod_root.join("config.toon")).unwrap(),
-        "port: 0\nbindAddress: 127.0.0.1\n"
+        backend.take_recorded_calls().len(),
+        1,
+        "diagnostics is one read-only host call with no mutation"
     );
 }

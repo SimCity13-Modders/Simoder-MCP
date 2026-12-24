@@ -6,5 +6,5 @@
 - [Package instructions](AGENTS.md): security and collaboration boundaries.
 - [Native session contracts](docs/native-session.md): how a session is confirmed or loaded, and what the game must report first.
 - [Tool inventory](docs/tool-inventory.md): every built-in tool with its real inputs and preconditions.
-- [Runtime analysis](docs/runtime-analysis.md): existing diagnostic consumers.
+- [Runtime analysis](docs/runtime-analysis.md): in-process memory analysis, PE export and REA import.
 - [Definition of done](docs/ai/definition-of-done.md): the gates this repository is held to.

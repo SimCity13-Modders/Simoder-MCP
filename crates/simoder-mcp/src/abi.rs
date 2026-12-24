@@ -1,4 +1,5 @@
-//! Native Module Host Boundary (`ABI v2`) for `simoder_mcp.dll` (`Simoder-SDK/Native/native.h`).
+//! Native Module Host Boundary (`ABI v2`) for `simoder_mcp.dll` (`Simoder-SDK/Native/native.h`)
+//! and the host semantic table (`Simoder-SDK/Native/semantic_host.h`).
 //!
 //! Exports the five undecorated C ABI v2 lifecycle functions required by `Simoder`:
 //! - [`SimoderModule_QueryV2`]
@@ -7,7 +8,7 @@
 //! - [`SimoderModule_QuiesceV2`]
 //! - [`SimoderModule_DrainV2`]
 //!
-//! Enforces single-owner game-bound lifetime (`U4` / `Simoder-DevTools-MCP#1`):
+//! Enforces single-owner game-bound lifetime:
 //! `PrepareV2` stages the generation without opening a listener; `AdmitV2` activates MCP only after
 //! native trust and base readiness; `QuiesceV2` immediately closes MCP admission on mod disable or
 //! game shutdown; `DrainV2` returns [`SdResult::Busy`] while any tool call is in flight.
@@ -43,6 +44,12 @@ use crate::host::LiveHostBackend;
 use crate::http_server::McpHttpServerHandle;
 #[cfg(not(test))]
 use crate::protocol::McpServerEngine;
+
+mod bootstrap;
+mod lifecycle;
+
+pub use bootstrap::global_mcp_lifecycle;
+use bootstrap::*;
 
 /// Native module ABI v2 result codes (`SdResult` `0..=16` in `Simoder-SDK/Native/{abi_v1.h,native.h}`).
 #[repr(u32)]
@@ -132,7 +139,10 @@ pub struct SdHostApiV2 {
     pub dispatch_api_ptr: usize,
     /// Opaque pointer to `SdCredentialApi` (or `0` when absent).
     pub credential_api_ptr: usize,
-    /// Opaque pointer to `SdSemanticApi` (or `0` when absent).
+    /// Opaque pointer to the host semantic table (`SdSemanticHostApiV2` in
+    /// `Simoder-SDK/Native/semantic_host.h`, schema version 7 on the current host, or `0` when
+    /// absent). The frozen baseline `native.h` types this slot as `const SdSemanticApi *`; the
+    /// published table layout is [`SdSemanticHostApiV2`] below.
     pub semantic_api_ptr: usize,
 }
 
@@ -153,13 +163,23 @@ impl SdHostApiV2 {
     }
 }
 
-/// Optional host-supplied synchronous `EAWebKit` JS evaluator (`SdHostApiV2::semantic_api_ptr`).
+/// Host semantic table published at `SdHostApiV2::semantic_api_ptr`.
+///
+/// Mirrors `SdSemanticHostApiV2` in `Simoder-SDK/Native/semantic_host.h` and
+/// `SdSemanticHostApiV2Raw` in Simoder's `win32_semantic_abi.rs` field-for-field. The layout is
+/// `44` bytes on `i686` and `80` bytes on `x86_64`; the layout test at the bottom of this module
+/// pins every field offset against the SDK declaration. The MCP mirror wraps the always-populated
+/// v4/v5 callbacks (`set_mod_enabled`, `runtime_snapshot`, `install_debug_tool_overlay`) in
+/// `Option` to null-check the slots defensively; `Option<extern "C" fn>` has the same pointer
+/// representation as the SDK's non-null function pointer, so sizes and offsets do not change.
+/// Version gates (`header.version` and `header.size`) are checked before each optional callback
+/// is read.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SdSemanticHostApiV2 {
     /// Exact struct byte size (`>= 12`/`16` on `i686`, `>= 16`/`24` on `x86_64`).
     pub size: u32,
-    /// Schema version (`1`..=`5`).
+    /// Schema version (`1`..=`7`).
     pub version: u32,
     /// Owning-thread JS evaluation callback (`(script_fn, arg_json) -> Result<String, String>`).
     pub eval_ui_js: extern "C" fn(
@@ -195,13 +215,59 @@ pub struct SdSemanticHostApiV2 {
         out_len: *mut usize,
     ) -> u32,
     /// Optional v4 game-thread mod lifecycle action.
-    pub set_mod_enabled: Option<extern "C" fn(*const u8, usize, u32, *mut u8, usize, *mut usize) -> u32>,
+    pub set_mod_enabled:
+        Option<extern "C" fn(*const u8, usize, u32, *mut u8, usize, *mut usize) -> u32>,
     /// Optional v4 current loader snapshot callback.
     pub runtime_snapshot: Option<extern "C" fn(*mut u8, usize, *mut usize) -> u32>,
     /// Optional v5 game-thread retail debug-tool overlay installation callback.
     pub install_debug_tool_overlay:
         Option<extern "C" fn(u32, u32, *mut u8, usize, *mut usize) -> u32>,
+    /// Optional v6 named game-operation callback. The Simoder host owns the implementation.
+    pub game_operation:
+        Option<extern "C" fn(*const u8, usize, *mut u8, usize, *mut usize, u32) -> u32>,
+    /// Optional v7 operation with an owner-bound, live permit and status handle.
+    pub scoped_game_operation: Option<ScopedGameOperationFn>,
 }
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<SdSemanticHostApiV2>() == 44);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<SdSemanticHostApiV2>() == 80);
+
+/// v7 operation callback (`SdSemanticScopedGameOperationFn` in `Native/semantic_host.h`).
+/// The borrowed permit remains valid until the callback returns.
+pub type ScopedGameOperationFn = extern "C" fn(
+    *const GameOperationPermitRaw,
+    *const u8,
+    usize,
+    *mut u8,
+    usize,
+    *mut usize,
+    *mut u64,
+    u32,
+) -> u32;
+
+/// Native owner and non-secret session scope with a borrowed permission check.
+///
+/// Mirrors `SdGameOperationPermit` in `Native/semantic_host.h` and `GameOperationPermitRaw` in
+/// Simoder's `win32_semantic_abi.rs` field-for-field (`24` bytes on `i686`, `32` on `x86_64`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GameOperationPermitRaw {
+    /// Owner issued by the native loader.
+    pub owner: SdHandle,
+    /// Authenticated session registration, used to scope result lookup.
+    pub scope: u64,
+    /// Nonblocking check returning `SdResult::Ok` while the capability is still valid.
+    pub check: Option<extern "C" fn(usize) -> u32>,
+    /// Caller-owned context valid for the duration of the scoped native call.
+    pub context: usize,
+}
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<GameOperationPermitRaw>() == 24);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<GameOperationPermitRaw>() == 32);
 
 pub(crate) static HOST_SEMANTIC_API_PTR: AtomicUsize = AtomicUsize::new(0);
 
@@ -260,381 +326,10 @@ struct GenerationSlot {
     in_flight_calls: usize,
 }
 
-/// Thread-safe lifecycle coordinator backing the native mod `.dll` exports (`U4` single-owner contract).
+/// Thread-safe lifecycle coordinator backing the native mod `.dll` exports (single-owner contract).
 #[derive(Debug, Default)]
 pub struct NativeMcpLifecycle {
     generations: Mutex<Vec<GenerationSlot>>,
-}
-
-impl NativeMcpLifecycle {
-    /// Create a fresh [`NativeMcpLifecycle`] tracker.
-    pub const fn new() -> Self {
-        Self {
-            generations: Mutex::new(Vec::new()),
-        }
-    }
-
-    /// Safe implementation of `SimoderModule_QueryV2`.
-    pub fn query_v2(&self, host_version: u32, out: &mut SdModuleDescriptorV2) -> SdResult {
-        if host_version != SD_U2A_HOST_VERSION
-            || out.header.size != SD_MODULE_DESCRIPTOR_V2_SIZE
-            || out.header.version != SD_U2A_HOST_VERSION
-        {
-            return SdResult::Version;
-        }
-        let Ok(bytes) = hex::decode(SD_CONTRACT_SHA256_HEX) else {
-            return SdResult::Invalid;
-        };
-        let Ok(digest) = <[u8; 32]>::try_from(bytes.as_slice()) else {
-            return SdResult::Invalid;
-        };
-        out.host_version = SD_U2A_HOST_VERSION;
-        out.base_contract_version = SD_BASE_CONTRACT_VERSION;
-        out.reserved0 = 0;
-        out.reserved1 = 0;
-        out.contract_sha256 = digest;
-        SdResult::Ok
-    }
-
-    /// Safe implementation of `SimoderModule_PrepareV2`.
-    pub fn prepare_v2(&self, host: &SdHostApiV2) -> SdResult {
-        if host.header.version != SD_U2A_HOST_VERSION
-            || host.header.size != size_of::<SdHostApiV2>() as u32
-            || host.owner.generation == 0
-        {
-            return SdResult::Invalid;
-        }
-        let mut gens = self.generations.lock();
-        if gens.len() >= MAX_MODULE_GENERATIONS {
-            return SdResult::RestartRequired;
-        }
-        // Reject duplicate active or non-drained owner.
-        if gens
-            .iter()
-            .any(|g| g.owner == host.owner || g.state != ModuleScopeState::Drained)
-        {
-            return SdResult::Conflict;
-        }
-        gens.push(GenerationSlot {
-            owner: host.owner,
-            state: ModuleScopeState::Prepared,
-            in_flight_calls: 0,
-        });
-        SdResult::Ok
-    }
-
-    /// Safe implementation of `SimoderModule_AdmitV2`.
-    pub fn admit_v2(&self, owner: SdHandle) -> SdResult {
-        let mut gens = self.generations.lock();
-        if gens
-            .iter()
-            .any(|g| g.owner != owner && g.state == ModuleScopeState::Active)
-        {
-            return SdResult::Conflict;
-        }
-        let Some(slot) = gens.iter_mut().find(|g| g.owner == owner) else {
-            return SdResult::Stale;
-        };
-        if slot.state != ModuleScopeState::Prepared {
-            return SdResult::Invalid;
-        }
-        slot.state = ModuleScopeState::Active;
-        SdResult::Ok
-    }
-
-    /// Safe implementation of `SimoderModule_QuiesceV2` (idempotent, nonblocking, immediately closes MCP admission).
-    pub fn quiesce_v2(&self, owner: SdHandle) -> SdResult {
-        self.quiesce_then(owner, || {})
-    }
-
-    /// Close admission for the specified live generation before running teardown.
-    fn quiesce_then(&self, owner: SdHandle, teardown: impl FnOnce()) -> SdResult {
-        {
-            let mut gens = self.generations.lock();
-            let Some(slot) = gens.iter_mut().find(|g| g.owner == owner) else {
-                return SdResult::Stale;
-            };
-            if slot.state == ModuleScopeState::Drained {
-                return SdResult::Ok;
-            }
-            slot.state = ModuleScopeState::Stopping;
-        }
-        teardown();
-        SdResult::Ok
-    }
-
-    /// Safe implementation of `SimoderModule_DrainV2` (returns `SdResult::Busy` while MCP tool calls are in flight).
-    pub fn drain_v2(&self, owner: SdHandle) -> SdResult {
-        let mut gens = self.generations.lock();
-        let Some(slot) = gens.iter_mut().find(|g| g.owner == owner) else {
-            return SdResult::Stale;
-        };
-        if slot.in_flight_calls > 0 {
-            return SdResult::Busy;
-        }
-        slot.state = ModuleScopeState::Drained;
-        SdResult::Ok
-    }
-
-    /// Return the currently active owner handle, if an admitted generation is running.
-    pub fn active_owner(&self) -> Option<SdHandle> {
-        let gens = self.generations.lock();
-        gens.iter()
-            .find(|g| g.state == ModuleScopeState::Active)
-            .map(|g| g.owner)
-    }
-
-    /// Return the [`ModuleScopeState`] for `owner`.
-    pub fn state_of(&self, owner: SdHandle) -> Option<ModuleScopeState> {
-        let gens = self.generations.lock();
-        gens.iter().find(|g| g.owner == owner).map(|g| g.state)
-    }
-
-    /// Try to acquire an in-flight call lease on the currently active generation (`RAII` guard).
-    pub fn try_enter_call(&self) -> Result<SdHandle, SdResult> {
-        let mut gens = self.generations.lock();
-        let Some(slot) = gens.iter_mut().find(|g| g.state == ModuleScopeState::Active) else {
-            return Err(SdResult::NotReady);
-        };
-        slot.in_flight_calls = slot.in_flight_calls.saturating_add(1);
-        Ok(slot.owner)
-    }
-
-    /// Release an in-flight call lease on `owner`.
-    pub fn leave_call(&self, owner: SdHandle) {
-        let mut gens = self.generations.lock();
-        if let Some(slot) = gens.iter_mut().find(|g| g.owner == owner) {
-            slot.in_flight_calls = slot.in_flight_calls.saturating_sub(1);
-        }
-    }
-
-    /// Simulate an in-flight call count adjustment for deterministic `DrainV2` `SD_BUSY` testing.
-    pub fn set_in_flight_for_test(&self, owner: SdHandle, count: usize) {
-        let mut gens = self.generations.lock();
-        if let Some(slot) = gens.iter_mut().find(|g| g.owner == owner) {
-            slot.in_flight_calls = count;
-        }
-    }
-}
-
-static GLOBAL_LIFECYCLE: OnceLock<Arc<NativeMcpLifecycle>> = OnceLock::new();
-static GLOBAL_HTTP_SERVER: OnceLock<Mutex<Option<McpHttpServerHandle>>> = OnceLock::new();
-static GLOBAL_LIFECYCLE_EXPORT_LOCK: Mutex<()> = Mutex::new(());
-#[cfg(not(test))]
-static GLOBAL_SINGLETON_MUTEX: OnceLock<Mutex<usize>> = OnceLock::new();
-
-#[cfg(all(windows, not(test)))]
-#[allow(unsafe_code)]
-mod singleton_ffi {
-    use std::ffi::c_void;
-    use std::ptr::null_mut;
-
-    const ERROR_ALREADY_EXISTS: u32 = 183;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateMutexW(
-            lp_mutex_attributes: *mut c_void,
-            b_initial_owner: i32,
-            lp_name: *const u16,
-        ) -> *mut c_void;
-        fn ReleaseMutex(h_mutex: *mut c_void) -> i32;
-        fn CloseHandle(h_object: *mut c_void) -> i32;
-        fn GetLastError() -> u32;
-    }
-
-    #[allow(unsafe_code)]
-    pub(super) fn acquire(name: &str) -> Result<usize, super::SdResult> {
-        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: Valid NUL-terminated UTF-16 Win32 named mutex string in local session namespace.
-        let handle = unsafe { CreateMutexW(null_mut(), 1, wide.as_ptr()) };
-        if handle.is_null() {
-            return Err(super::SdResult::OperationFailed);
-        }
-        // SAFETY: Query immediately after `CreateMutexW` to detect duplicate owner across instances.
-        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
-            return Err(super::SdResult::Conflict);
-        }
-        Ok(handle as usize)
-    }
-
-    #[allow(unsafe_code)]
-    pub(super) fn release(raw: usize) {
-        if raw != 0 {
-            let h = raw as *mut c_void;
-            // SAFETY: Valid mutex handle acquired earlier by `acquire`.
-            unsafe {
-                let _ = ReleaseMutex(h);
-                let _ = CloseHandle(h);
-            }
-        }
-    }
-}
-
-/// Access the process-wide [`NativeMcpLifecycle`] singleton backing the DLL's C ABI v2 exports.
-pub fn global_mcp_lifecycle() -> &'static Arc<NativeMcpLifecycle> {
-    GLOBAL_LIFECYCLE.get_or_init(|| Arc::new(NativeMcpLifecycle::new()))
-}
-
-fn global_http_slot() -> &'static Mutex<Option<McpHttpServerHandle>> {
-    GLOBAL_HTTP_SERVER.get_or_init(|| Mutex::new(None))
-}
-
-#[cfg(not(test))]
-fn global_singleton_slot() -> &'static Mutex<usize> {
-    GLOBAL_SINGLETON_MUTEX.get_or_init(|| Mutex::new(0))
-}
-
-#[cfg(not(test))]
-fn acquire_singleton_guard() -> SdResult {
-    let mut slot = global_singleton_slot().lock();
-    if *slot != 0 {
-        return SdResult::Ok;
-    }
-    #[cfg(windows)]
-    {
-        match singleton_ffi::acquire(MCP_SINGLETON_MUTEX_NAME) {
-            Ok(raw) => {
-                *slot = raw;
-                SdResult::Ok
-            }
-            Err(err) => err,
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        *slot = 1;
-        SdResult::Ok
-    }
-}
-
-#[cfg(not(test))]
-fn release_singleton_guard() {
-    let raw = {
-        let mut slot = global_singleton_slot().lock();
-        let prev = *slot;
-        *slot = 0;
-        prev
-    };
-    #[cfg(windows)]
-    singleton_ffi::release(raw);
-    #[cfg(not(windows))]
-    let _ = raw;
-}
-
-#[cfg(not(test))]
-fn detect_game_root() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent()?.parent().map(Path::to_path_buf))
-}
-
-#[cfg(not(test))]
-fn resolve_or_create_mcp_token(game_root: Option<&Path>) -> String {
-    if let Ok(val) = std::env::var(ENV_MCP_HTTP_TOKEN) {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-
-    let token_path = game_root.map(|root| root.join(MCP_TOKEN_RELATIVE_PATH));
-    if let Some(ref path) = token_path
-        && let Ok(existing) = fs::read_to_string(path)
-    {
-        let trimmed = existing.trim();
-        if trimmed.len() >= 16 {
-            return trimmed.to_string();
-        }
-    }
-
-    let stack_marker = 0_usize;
-    let heap_marker = Box::new(std::process::id());
-    let now_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0_u128, |d| d.as_nanos());
-    let mut hasher = Sha256::new();
-    hasher.update(now_ns.to_le_bytes());
-    hasher.update(std::process::id().to_le_bytes());
-    hasher.update((&stack_marker as *const usize as usize).to_le_bytes());
-    hasher.update((&*heap_marker as *const u32 as usize).to_le_bytes());
-    let generated = hex::encode(hasher.finalize());
-
-    if let Some(path) = token_path {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(&path, format!("{generated}\n"));
-    }
-    generated
-}
-
-#[cfg(not(test))]
-fn start_global_http_server_on_admit() -> SdResult {
-    let mutex_res = acquire_singleton_guard();
-    if mutex_res != SdResult::Ok {
-        return mutex_res;
-    }
-
-    let mut slot = global_http_slot().lock();
-    if slot.is_some() {
-        return SdResult::Ok;
-    }
-    let lifecycle = Arc::clone(global_mcp_lifecycle());
-    let game_root = detect_game_root();
-    let token = resolve_or_create_mcp_token(game_root.as_deref());
-    let mut auth = McpAuthManager::new(1);
-    auth.register_full_session(
-        DEFAULT_LOOPBACK_SESSION_ID,
-        "antigravity-http-client",
-        &token,
-    );
-    let log_bridge = crate::abi_bridges::host_log_bridge();
-    let backend = Arc::new(
-        LiveHostBackend::with_js_bridge(
-            std::process::id(),
-            game_root,
-            crate::abi_bridges::host_eval_ui_js_bridge(),
-        )
-        .with_host_log(log_bridge.clone())
-        .with_mod_control(crate::abi_bridges::host_mod_control_bridge())
-        .with_runtime_snapshot(crate::abi_bridges::host_runtime_snapshot_bridge())
-        .with_debug_tool_overlay(crate::abi_bridges::host_debug_tool_overlay_bridge())
-        .with_external_tools(crate::abi_bridges::host_external_tools_bridge(log_bridge)),
-    );
-    let engine = Arc::new(McpServerEngine::new(lifecycle, auth, backend));
-    let bind = std::env::var(ENV_MCP_HTTP_BIND)
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_MCP_HTTP_BIND.to_string());
-
-    match McpHttpServerHandle::start(
-        &bind,
-        engine,
-        DEFAULT_LOOPBACK_SESSION_ID.to_string(),
-        token,
-        true,
-    ) {
-        Ok(handle) => {
-            *slot = Some(handle);
-            SdResult::Ok
-        }
-        Err(_) => {
-            release_singleton_guard();
-            SdResult::Conflict
-        }
-    }
-}
-
-fn stop_global_http_server() {
-    if let Some(handle) = global_http_slot().lock().take() {
-        handle.stop();
-    }
-    #[cfg(not(test))]
-    release_singleton_guard();
 }
 
 /// Required undecorated C ABI v2 export (`SimoderModule_QueryV2`) negotiating host version 2 and contract SHA-256.
@@ -715,52 +410,58 @@ pub extern "C" fn SimoderModule_DrainV2(owner: SdHandle) -> SdResult {
 }
 
 #[cfg(test)]
-mod quiesce_tests {
-    use super::*;
-    use std::sync::{Arc, mpsc};
-    use std::time::Duration;
+mod quiesce_tests;
 
-    /// Admission is closed before teardown can block, while existing calls remain drainable.
-    #[test]
-    fn quiesce_closes_admission_before_teardown() {
-        let lifecycle = Arc::new(NativeMcpLifecycle::new());
-        let owner = SdHandle { slot: 1, generation: 1 };
-        assert_eq!(lifecycle.prepare_v2(&SdHostApiV2::new(owner)), SdResult::Ok);
-        assert_eq!(lifecycle.admit_v2(owner), SdResult::Ok);
-        assert_eq!(lifecycle.try_enter_call(), Ok(owner));
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (finish_tx, finish_rx) = mpsc::channel();
-        let worker_lifecycle = Arc::clone(&lifecycle);
-        let worker = std::thread::spawn(move || {
-            worker_lifecycle.quiesce_then(owner, || {
-                entered_tx.send(()).unwrap();
-                finish_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            })
-        });
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(lifecycle.try_enter_call(), Err(SdResult::NotReady));
-        assert_eq!(lifecycle.drain_v2(owner), SdResult::Busy);
-        lifecycle.leave_call(owner);
-        finish_tx.send(()).unwrap();
-        assert_eq!(worker.join().unwrap(), SdResult::Ok);
-        assert_eq!(lifecycle.drain_v2(owner), SdResult::Ok);
-    }
+#[cfg(test)]
+mod layout_tests {
+    use std::mem::{offset_of, size_of};
 
-    /// Unknown or already drained owners cannot tear down another live generation.
+    use super::{GameOperationPermitRaw, SdHostApiV2, SdSemanticHostApiV2};
+
+    /// Pin the host semantic table and permit offsets to `Simoder-SDK/Native/semantic_host.h`.
     #[test]
-    fn stale_and_drained_owners_cannot_run_teardown() {
-        let lifecycle = NativeMcpLifecycle::new();
-        let old = SdHandle { slot: 1, generation: 1 };
-        let current = SdHandle { slot: 2, generation: 2 };
-        assert_eq!(lifecycle.prepare_v2(&SdHostApiV2::new(old)), SdResult::Ok);
-        assert_eq!(lifecycle.admit_v2(old), SdResult::Ok);
-        assert_eq!(lifecycle.quiesce_v2(old), SdResult::Ok);
-        assert_eq!(lifecycle.drain_v2(old), SdResult::Ok);
-        assert_eq!(lifecycle.prepare_v2(&SdHostApiV2::new(current)), SdResult::Ok);
-        assert_eq!(lifecycle.admit_v2(current), SdResult::Ok);
-        let unexpected = || panic!("teardown must not run for a stale generation");
-        assert_eq!(lifecycle.quiesce_then(old, unexpected), SdResult::Ok);
-        assert_eq!(lifecycle.quiesce_then(SdHandle { slot: 99, generation: 99 }, unexpected), SdResult::Stale);
-        assert_eq!(lifecycle.active_owner(), Some(current));
+    fn semantic_host_table_matches_sdk_declaration_layout() {
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(size_of::<SdHostApiV2>(), 32);
+            assert_eq!(size_of::<SdSemanticHostApiV2>(), 44);
+            assert_eq!(offset_of!(SdSemanticHostApiV2, eval_ui_js), 8);
+            assert_eq!(offset_of!(SdSemanticHostApiV2, log_message), 12);
+            assert_eq!(offset_of!(SdSemanticHostApiV2, list_mod_tools), 16);
+            assert_eq!(offset_of!(SdSemanticHostApiV2, invoke_mod_tool), 20);
+            assert_eq!(offset_of!(SdSemanticHostApiV2, set_mod_enabled), 24);
+            assert_eq!(offset_of!(SdSemanticHostApiV2, runtime_snapshot), 28);
+            assert_eq!(
+                offset_of!(SdSemanticHostApiV2, install_debug_tool_overlay),
+                32
+            );
+            assert_eq!(offset_of!(SdSemanticHostApiV2, game_operation), 36);
+            assert_eq!(offset_of!(SdSemanticHostApiV2, scoped_game_operation), 40);
+            assert_eq!(size_of::<GameOperationPermitRaw>(), 24);
+            assert_eq!(offset_of!(GameOperationPermitRaw, scope), 8);
+            assert_eq!(offset_of!(GameOperationPermitRaw, check), 16);
+            assert_eq!(offset_of!(GameOperationPermitRaw, context), 20);
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<SdHostApiV2>(), 48);
+            assert_eq!(size_of::<SdSemanticHostApiV2>(), 80);
+            assert_eq!(offset_of!(SdSemanticHostApiV2, eval_ui_js), 8);
+            assert_eq!(offset_of!(SdSemanticHostApiV2, log_message), 16);
+            assert_eq!(offset_of!(SdSemanticHostApiV2, list_mod_tools), 24);
+            assert_eq!(offset_of!(SdSemanticHostApiV2, invoke_mod_tool), 32);
+            assert_eq!(offset_of!(SdSemanticHostApiV2, set_mod_enabled), 40);
+            assert_eq!(offset_of!(SdSemanticHostApiV2, runtime_snapshot), 48);
+            assert_eq!(
+                offset_of!(SdSemanticHostApiV2, install_debug_tool_overlay),
+                56
+            );
+            assert_eq!(offset_of!(SdSemanticHostApiV2, game_operation), 64);
+            assert_eq!(offset_of!(SdSemanticHostApiV2, scoped_game_operation), 72);
+            assert_eq!(size_of::<GameOperationPermitRaw>(), 32);
+            assert_eq!(offset_of!(GameOperationPermitRaw, scope), 8);
+            assert_eq!(offset_of!(GameOperationPermitRaw, check), 16);
+            assert_eq!(offset_of!(GameOperationPermitRaw, context), 24);
+        }
     }
 }

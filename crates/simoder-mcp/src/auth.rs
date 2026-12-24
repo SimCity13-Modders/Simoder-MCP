@@ -1,15 +1,19 @@
 #![forbid(unsafe_code)]
 
 //! Client authentication, explicit agent-access consent, fine-grained permission grants,
-//! runtime epoch binding, and live revocation for `simoder-mcp` (`Simoder-DevTools-MCP#3`).
+//! runtime epoch binding, and live revocation for `simoder-mcp`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
+use std::sync::Arc;
 
+use parking_lot::Mutex;
 use serde::Serialize;
 use serde_with::DeserializeFromStr;
 use sha2::{Digest, Sha256};
 use strum::{EnumString, IntoStaticStr, VariantArray};
 
+use crate::abi::{NativeMcpLifecycle, SdHandle};
 use crate::types::McpError;
 
 /// Built-in permission grant categories enforced by `simoder-mcp` before tool execution (`ADR-005`).
@@ -34,7 +38,7 @@ pub enum McpGrant {
     #[strum(to_string = "session.read")]
     #[serde(rename = "session.read")]
     SessionRead,
-    /// Permission to launch, enter menu, skip intro, create Sandbox regions, claim cities, load cities, or request normal exit.
+    /// Permission to perform admitted session and Sandbox actions, including camera movement.
     #[strum(to_string = "session.mutate")]
     #[serde(rename = "session.mutate")]
     SessionMutate,
@@ -88,12 +92,68 @@ pub struct ClientSession {
 }
 
 /// Security gate managing client identities, explicit agent consent, permission grants,
-/// token epoch freshness, and live mid-session revocation (`Simoder-DevTools-MCP#3`).
+/// token epoch freshness, and live mid-session revocation.
 #[derive(Debug)]
 pub struct McpAuthManager {
     current_epoch: u64,
     global_agent_opt_in: bool,
-    sessions: BTreeMap<String, ClientSession>,
+    consent_revision: Arc<()>,
+    next_session_scope: Option<NonZeroU64>,
+    sessions: BTreeMap<String, RegisteredSession>,
+}
+
+#[derive(Debug)]
+struct RegisteredSession {
+    scope: Option<NonZeroU64>,
+    revision: Arc<ClientSession>,
+}
+
+/// Request admission snapshot. The registry replaces the revision when authority changes.
+pub(crate) struct AuthorizedSession {
+    scope: NonZeroU64,
+    revision: Arc<ClientSession>,
+    consent_revision: Arc<()>,
+}
+
+/// Authority borrowed by a named operation during its synchronous call into Simoder.
+///
+/// The native host checks it again immediately before dispatch on the owning thread.
+pub struct ExecutionPermit<'a> {
+    owner: SdHandle,
+    lifecycle: &'a NativeMcpLifecycle,
+    auth: &'a Mutex<McpAuthManager>,
+    session: AuthorizedSession,
+}
+
+impl<'a> ExecutionPermit<'a> {
+    /// Bind an authenticated request to the native generation that admitted it.
+    pub(crate) fn new(
+        owner: SdHandle,
+        lifecycle: &'a NativeMcpLifecycle,
+        auth: &'a Mutex<McpAuthManager>,
+        session: AuthorizedSession,
+    ) -> Self {
+        Self {
+            owner,
+            lifecycle,
+            auth,
+            session,
+        }
+    }
+
+    /// Return the native owner and the authenticated session's opaque non-secret scope.
+    pub(crate) fn scope(&self) -> (SdHandle, u64) {
+        (self.owner, self.session.scope.get())
+    }
+
+    /// Check the live owner and admission revision without blocking the game thread.
+    pub(crate) fn is_current(&self) -> bool {
+        self.lifecycle.owner_is_active_now(self.owner)
+            && self
+                .auth
+                .try_lock()
+                .is_some_and(|auth| auth.permit_is_current(&self.session))
+    }
 }
 
 impl Default for McpAuthManager {
@@ -108,6 +168,8 @@ impl McpAuthManager {
         Self {
             current_epoch: initial_epoch.max(1),
             global_agent_opt_in: true,
+            consent_revision: Arc::new(()),
+            next_session_scope: Some(NonZeroU64::MIN),
             sessions: BTreeMap::new(),
         }
     }
@@ -120,12 +182,16 @@ impl McpAuthManager {
     /// Advance the runtime epoch (for example on mod reload or city/session reset), invalidating all prior tokens.
     pub fn advance_epoch(&mut self) -> u64 {
         self.current_epoch = self.current_epoch.saturating_add(1);
+        self.consent_revision = Arc::new(());
         self.current_epoch
     }
 
     /// Enable or disable global user opt-in for MCP agent access.
     pub fn set_global_agent_opt_in(&mut self, enabled: bool) {
-        self.global_agent_opt_in = enabled;
+        if self.global_agent_opt_in != enabled {
+            self.global_agent_opt_in = enabled;
+            self.consent_revision = Arc::new(());
+        }
     }
 
     /// Provision an authenticated [`ClientSession`] with explicit consent and an initial grant set.
@@ -148,7 +214,15 @@ impl McpAuthManager {
             grants: grants.into_iter().collect(),
             revoked: false,
         };
-        self.sessions.insert(session_id, session.clone());
+        let scope = self.next_session_scope;
+        self.next_session_scope = scope.and_then(|scope| scope.checked_add(1));
+        self.sessions.insert(
+            session_id,
+            RegisteredSession {
+                scope,
+                revision: Arc::new(session.clone()),
+            },
+        );
         session
     }
 
@@ -171,7 +245,9 @@ impl McpAuthManager {
         let Some(session) = self.sessions.get_mut(session_id) else {
             return false;
         };
-        session.user_consent_approved = approved;
+        if session.revision.user_consent_approved != approved {
+            Arc::make_mut(&mut session.revision).user_consent_approved = approved;
+        }
         true
     }
 
@@ -180,7 +256,10 @@ impl McpAuthManager {
         let Some(session) = self.sessions.get_mut(session_id) else {
             return false;
         };
-        session.grants.insert(grant.into());
+        let grant = grant.into();
+        if !session.revision.grants.contains(&grant) {
+            Arc::make_mut(&mut session.revision).grants.insert(grant);
+        }
         true
     }
 
@@ -189,7 +268,8 @@ impl McpAuthManager {
         let Some(session) = self.sessions.get_mut(session_id) else {
             return false;
         };
-        session.grants.remove(grant)
+        session.revision.grants.contains(grant)
+            && Arc::make_mut(&mut session.revision).grants.remove(grant)
     }
 
     /// Permanently revoke an entire client session (`session_id`).
@@ -197,7 +277,9 @@ impl McpAuthManager {
         let Some(session) = self.sessions.get_mut(session_id) else {
             return false;
         };
-        session.revoked = true;
+        if !session.revision.revoked {
+            Arc::make_mut(&mut session.revision).revoked = true;
+        }
         true
     }
 
@@ -213,7 +295,11 @@ impl McpAuthManager {
                 "global agent-access opt-in is disabled".into(),
             ));
         }
-        let Some(session) = self.sessions.get(session_id) else {
+        let Some(session) = self
+            .sessions
+            .get(session_id)
+            .map(|registered| registered.revision.as_ref())
+        else {
             return Err(McpError::AuthorizationDenied(format!(
                 "unknown client session '{session_id}'"
             )));
@@ -250,5 +336,120 @@ impl McpAuthManager {
             }
         }
         Ok(session)
+    }
+
+    /// Authenticate and capture the exact registry revision authorized for this request.
+    pub(crate) fn authorize_execution(
+        &self,
+        session_id: &str,
+        raw_token: &str,
+        required_grants: &[String],
+    ) -> Result<AuthorizedSession, McpError> {
+        self.authorize_call(session_id, raw_token, required_grants)?;
+        let Some(registered) = self.sessions.get(session_id) else {
+            return Err(McpError::AuthorizationDenied(
+                "Client session is absent".into(),
+            ));
+        };
+        let scope = registered.scope.ok_or_else(|| {
+            McpError::AuthorizationDenied("Client session identity space is exhausted".into())
+        })?;
+        Ok(AuthorizedSession {
+            scope,
+            revision: Arc::clone(&registered.revision),
+            consent_revision: Arc::clone(&self.consent_revision),
+        })
+    }
+
+    /// Check that admission has not changed since a request was authenticated.
+    fn permit_is_current(&self, permit: &AuthorizedSession) -> bool {
+        self.global_agent_opt_in
+            && self.current_epoch == permit.revision.issued_epoch
+            && Arc::ptr_eq(&self.consent_revision, &permit.consent_revision)
+            && self
+                .sessions
+                .get(&permit.revision.session_id)
+                .is_some_and(|current| Arc::ptr_eq(&current.revision, &permit.revision))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::{SdHostApiV2, SdResult};
+
+    const OWNER: SdHandle = SdHandle {
+        slot: 2,
+        generation: 1,
+    };
+    const ACTION: &str = "session.mutate";
+
+    fn authenticated() -> (NativeMcpLifecycle, Mutex<McpAuthManager>) {
+        let lifecycle = NativeMcpLifecycle::new();
+        assert_eq!(lifecycle.prepare_v2(&SdHostApiV2::new(OWNER)), SdResult::Ok);
+        assert_eq!(lifecycle.admit_v2(OWNER), SdResult::Ok);
+        let mut auth = McpAuthManager::default();
+        auth.register_session("session", "client", "token", true, [ACTION.into()]);
+        (lifecycle, Mutex::new(auth))
+    }
+
+    fn allow<'a>(
+        lifecycle: &'a NativeMcpLifecycle,
+        auth: &'a Mutex<McpAuthManager>,
+    ) -> ExecutionPermit<'a> {
+        let session = auth
+            .lock()
+            .authorize_execution("session", "token", &[ACTION.into()])
+            .unwrap();
+        ExecutionPermit::new(OWNER, lifecycle, auth, session)
+    }
+
+    #[test]
+    fn authorization_changes_do_not_revive_queued_requests() {
+        let (lifecycle, auth) = authenticated();
+        let old = allow(&lifecycle, &auth);
+        assert!(old.is_current());
+        {
+            let mut auth = auth.lock();
+            assert!(
+                !old.is_current(),
+                "the game thread must refuse a busy registry"
+            );
+            auth.revoke_permission("session", ACTION);
+            auth.grant_permission("session", ACTION);
+        }
+        assert!(!old.is_current());
+        let permitted = allow(&lifecycle, &auth);
+        assert!(permitted.is_current());
+        {
+            let mut auth = auth.lock();
+            auth.set_user_consent("session", false);
+            auth.set_user_consent("session", true);
+        }
+        assert!(!permitted.is_current());
+        let permitted = allow(&lifecycle, &auth);
+        {
+            let mut auth = auth.lock();
+            auth.set_global_agent_opt_in(false);
+            auth.set_global_agent_opt_in(true);
+        }
+        assert!(!permitted.is_current());
+        let permitted = allow(&lifecycle, &auth);
+        auth.lock().advance_epoch();
+        assert!(!permitted.is_current());
+    }
+
+    #[test]
+    fn replaced_sessions_and_quiesced_owners_cannot_use_an_old_permit() {
+        let (lifecycle, auth) = authenticated();
+        let prior = allow(&lifecycle, &auth);
+        auth.lock()
+            .register_session("session", "client", "token", true, [ACTION.into()]);
+        let replacement = allow(&lifecycle, &auth);
+        assert_ne!(prior.scope(), replacement.scope());
+        assert!(!prior.is_current());
+        assert!(replacement.is_current());
+        assert_eq!(lifecycle.quiesce_v2(OWNER), SdResult::Ok);
+        assert!(!replacement.is_current());
     }
 }

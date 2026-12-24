@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde_json::{Value as JsonValue, json};
 
 use super::{
-    BackendSimulationMode, ExternalModTool, ExternalModToolHandler, HostDispatchProvider,
+    BackendSimulationMode, ExternalModTool, ExternalModToolHandler, HostDispatchProvider, LogQuery,
     RecordedBackendCall, build_openscp_bridge_telemetry_snapshot,
     build_openscp_debug_tools_descriptor, decode_openscp_sldelta_v4_hex,
 };
@@ -18,13 +18,17 @@ use crate::types::{
     RoadDrawType, StartupStage, ZoneType,
 };
 
+mod actions;
+mod observe;
+mod session;
+
 struct RegisteredExternalTool {
     meta: ExternalModTool,
     handler: ExternalModToolHandler,
 }
 
 /// Host backend implementation supporting both deterministic reference fixture verification
-/// (`Simoder-DevTools-MCP#2`, `#4`) and live decoupled mod tool registration (`ADR-004`).
+/// and live decoupled mod tool registration (`ADR-004`).
 pub struct StandardHostBackend {
     mode: parking_lot::Mutex<BackendSimulationMode>,
     calls: parking_lot::Mutex<Vec<RecordedBackendCall>>,
@@ -44,8 +48,7 @@ impl StandardHostBackend {
     pub const FIXTURE_TIME_UTC: &'static str = "2026-01-02T03:04:05+00:00";
 
     /// 1x1 transparent PNG base64 fixture for window capture testing.
-    pub const FIXTURE_PNG_BASE64: &'static str =
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    pub const FIXTURE_PNG_BASE64: &'static str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
     /// Construct a [`StandardHostBackend`] bound to `game_pid`.
     pub fn new(game_pid: u32) -> Self {
@@ -194,180 +197,27 @@ impl StandardHostBackend {
 
 impl HostDispatchProvider for StandardHostBackend {
     fn native_session(&self, request: NativeSessionRequest) -> Result<JsonValue, McpToolError> {
-        let observation = json!({
-            "phase": "city",
-            "loadingFinalized": true,
-            "cityId": "2",
-            "cityUid": "3",
-            "regionId": "1"
-        });
-        let payload = match request.operation {
-            NativeSessionOperation::Observe
-            | NativeSessionOperation::EnterMenu
-            | NativeSessionOperation::LoadCity => observation,
-            NativeSessionOperation::SkipIntro => json!({
-                "requested": true,
-                "wasPlaying": false,
-                "introPlaying": false
-            }),
-            NativeSessionOperation::RegionTemplates => json!({
-                "regionTemplates": [{ "key": "1", "status": "ACTIVE" }]
-            }),
-            NativeSessionOperation::Regions => json!([]),
-            NativeSessionOperation::RegionDetails | NativeSessionOperation::CreateSandboxRegion => {
-                json!({
-                    "id": "1",
-                    "sandbox": true,
-                    "boxes": [{ "id": "2", "uid": "3", "isClaimed": true }]
-                })
-            }
-            NativeSessionOperation::ClaimCity => json!({
-                "region": {
-                    "id": "1",
-                    "sandbox": true,
-                    "boxes": [{ "id": "2", "uid": "3", "isClaimed": true }]
-                },
-                "city": { "id": "2", "uid": "3", "isClaimed": true }
-            }),
-            NativeSessionOperation::InspectWorldUnits => json!({
-                "regionId": "1",
-                "cityId": "2",
-                "cityUid": "3",
-                "total": 1,
-                "offset": 0,
-                "unitRefs": ["0,4294967295"],
-                "nativeBindings": { "available": false }
-            }),
-            NativeSessionOperation::InspectWorldUnit => json!({
-                "unitRef": "0,4294967295",
-                "nativeUnitRef": "0,4294967295",
-                "position": [0, 0, 0],
-                "unitName": "synthetic-unit",
-                "propKey": "synthetic-key"
-            }),
-        };
-        let envelope = if matches!(
-            request.operation,
-            NativeSessionOperation::EnterMenu | NativeSessionOperation::LoadCity
-        ) {
-            json!({
-                "completed": true,
-                "processId": 0,
-                "observedAtUtc": Self::FIXTURE_TIME_UTC,
-                "result": payload
-            })
-        } else {
-            json!({
-                "processId": 0,
-                "observedAtUtc": Self::FIXTURE_TIME_UTC,
-                "result": payload
-            })
-        };
-        let args = serde_json::to_value(&request).unwrap_or_else(|_| json!({}));
-        self.record_and_check("NativeSession", args, json!({ "result": envelope }))
+        self.op_native_session(request)
     }
 
     fn read_game_memory(&self, address: &str, length: i64) -> Result<JsonValue, McpToolError> {
-        self.record_and_check(
-            "ReadGameMemory",
-            json!({ "address": address, "length": length }),
-            json!({
-                "processId": 0,
-                "address": address,
-                "length": length,
-                "hex": "00".repeat(length as usize),
-                "sha256": "0".repeat(64),
-                "readAtUtc": Self::FIXTURE_TIME_UTC
-            }),
-        )
+        self.op_read_game_memory(address, length)
     }
 
     fn get_game_modules(&self) -> Result<JsonValue, McpToolError> {
-        self.record_and_check(
-            "GetGameModules",
-            json!({}),
-            json!({
-                "result": {
-                    "processId": 0,
-                    "observedAtUtc": Self::FIXTURE_TIME_UTC,
-                    "modules": [{
-                        "name": "synthetic.dll",
-                        "path": "synthetic.dll",
-                        "baseAddress": "0x400000",
-                        "imageSize": 4096
-                    }]
-                }
-            }),
-        )
+        self.op_get_game_modules()
     }
 
     fn export_game_code(&self) -> Result<JsonValue, McpToolError> {
-        self.record_and_check(
-            "ExportGameCode",
-            json!({}),
-            json!({
-                "result": {
-                    "schemaVersion": 1,
-                    "processId": 0,
-                    "capturedAtUtc": Self::FIXTURE_TIME_UTC,
-                    "sourcePath": "synthetic.exe",
-                    "sourceSha256": "synthetic-digest",
-                    "moduleBase": "0x400000",
-                    "artifactPath": "synthetic.bin",
-                    "artifactSha256": "synthetic-digest",
-                    "provenancePath": "synthetic.json",
-                    "format": "pe",
-                    "architecture": "x86",
-                    "sections": [{
-                        "name": ".text",
-                        "rva": "0x1000",
-                        "fileOffset": 512,
-                        "length": 1,
-                        "sha256": "synthetic-digest",
-                        "differsFromDisk": false
-                    }],
-                    "limitations": [
-                        "Analysis PE only; not a repaired runnable executable.",
-                        "Only executable sections contain observed runtime bytes; other sections retain disk bytes.",
-                        "Includes existing hooks; imports, object lifetimes and calling conventions remain unverified.",
-                        "No writable runtime data or heap exported; section stability is not a whole-process atomic snapshot."
-                    ]
-                }
-            }),
-        )
+        self.op_export_game_code()
     }
 
     fn set_mod_enabled(&self, mod_id: &str, enabled: bool) -> Result<JsonValue, McpToolError> {
-        self.record_and_check(
-            "SetModEnabled",
-            json!({ "modId": mod_id, "enabled": enabled }),
-            json!({
-                "result": {
-                    "requestId": "synthetic-request",
-                    "pid": 0,
-                    "success": true,
-                    "modId": mod_id,
-                    "enabled": enabled,
-                    "generation": 1,
-                    "error": ""
-                }
-            }),
-        )
+        self.op_set_mod_enabled(mod_id, enabled)
     }
 
     fn close_game(&self) -> Result<JsonValue, McpToolError> {
-        self.record_and_check(
-            "CloseGame",
-            json!({}),
-            json!({
-                "result": {
-                    "requested": true,
-                    "status": "close_queued",
-                    "processId": 0,
-                    "note": "The game may require save or exit confirmation. A queued request does not prove exit; no force termination is used."
-                }
-            }),
-        )
+        self.op_close_game()
     }
 
     fn start_session(
@@ -376,31 +226,15 @@ impl HostDispatchProvider for StandardHostBackend {
         region_name: Option<&str>,
         city_name: Option<&str>,
     ) -> Result<JsonValue, McpToolError> {
-        let mode_str: &'static str = mode.into();
-        self.record_and_check(
-            "StartSession",
-            json!({
-                "mode": mode_str,
-                "regionName": region_name,
-                "cityName": city_name
-            }),
-            Self::fixture_session_state(),
-        )
+        self.op_start_session(mode, region_name, city_name)
     }
 
     fn get_startup_state(&self) -> Result<JsonValue, McpToolError> {
-        self.record_and_check("GetState", json!({}), Self::fixture_session_state())
+        self.op_get_startup_state()
     }
 
     fn capture_window(&self, target: &str) -> Result<(JsonValue, String), McpToolError> {
-        self.record_and_check(
-            "CaptureWindow",
-            json!({ "target": target }),
-            (
-                Self::fixture_capture_metadata(),
-                Self::FIXTURE_PNG_BASE64.to_string(),
-            ),
-        )
+        self.op_capture_window(target)
     }
 
     fn click(
@@ -409,20 +243,7 @@ impl HostDispatchProvider for StandardHostBackend {
         normalized_x: f64,
         normalized_y: f64,
     ) -> Result<JsonValue, McpToolError> {
-        self.record_and_check(
-            "Click",
-            json!({
-                "captureId": capture_id,
-                "normalizedX": normalized_x,
-                "normalizedY": normalized_y
-            }),
-            json!({
-                "result": {
-                    "accepted": true,
-                    "mechanism": "synthetic-input-path"
-                }
-            }),
-        )
+        self.op_click(capture_id, normalized_x, normalized_y)
     }
 
     fn drag(
@@ -434,39 +255,11 @@ impl HostDispatchProvider for StandardHostBackend {
         end_y: f64,
         steps: u32,
     ) -> Result<JsonValue, McpToolError> {
-        self.record_and_check(
-            "Drag",
-            json!({
-                "captureId": capture_id,
-                "startX": start_x,
-                "startY": start_y,
-                "endX": end_x,
-                "endY": end_y,
-                "steps": steps
-            }),
-            json!({
-                "result": {
-                    "accepted": true,
-                    "steps": steps,
-                    "mechanism": "synthetic-input-path"
-                }
-            }),
-        )
+        self.op_drag(capture_id, start_x, start_y, end_x, end_y, steps)
     }
 
     fn send_key(&self, target: &str, key: AllowedKey) -> Result<JsonValue, McpToolError> {
-        let key_str: &'static str = key.into();
-        self.record_and_check(
-            "SendKey",
-            json!({ "target": target, "key": key_str }),
-            json!({
-                "result": {
-                    "accepted": true,
-                    "key": key_str.to_ascii_lowercase(),
-                    "target": target
-                }
-            }),
-        )
+        self.op_send_key(target, key)
     }
 
     fn confirm_stage(
@@ -476,17 +269,7 @@ impl HostDispatchProvider for StandardHostBackend {
         confidence: f64,
         note: Option<&str>,
     ) -> Result<JsonValue, McpToolError> {
-        let stage_str: &'static str = stage.into();
-        self.record_and_check(
-            "ConfirmStage",
-            json!({
-                "captureId": capture_id,
-                "stage": stage_str,
-                "confidence": confidence,
-                "note": note
-            }),
-            Self::fixture_session_state(),
-        )
+        self.op_confirm_stage(capture_id, stage, confidence, note)
     }
 
     fn wait_for_stage(
@@ -494,102 +277,27 @@ impl HostDispatchProvider for StandardHostBackend {
         stage: StartupStage,
         timeout_seconds: i64,
     ) -> Result<JsonValue, McpToolError> {
-        let stage_str: &'static str = stage.into();
-        self.record_and_check(
-            "WaitForStage",
-            json!({
-                "stage": stage_str,
-                "timeoutSeconds": timeout_seconds
-            }),
-            Self::fixture_session_state(),
-        )
+        self.op_wait_for_stage(stage, timeout_seconds)
     }
 
     fn get_diagnostics(&self) -> Result<(JsonValue, Option<String>), McpToolError> {
-        let without_image = *self.mode.lock() == BackendSimulationMode::WithoutImage;
-        let last_capture = if without_image {
-            JsonValue::Null
-        } else {
-            Self::fixture_capture_metadata()
-        };
-        let png = if without_image {
-            None
-        } else {
-            Some(Self::FIXTURE_PNG_BASE64.to_string())
-        };
-        self.record_and_check(
-            "GetDiagnostics",
-            json!({}),
-            (
-                json!({
-                    "state": Self::fixture_session_state(),
-                    "overlayModules": ["synthetic-module"],
-                    "recentLogLines": ["synthetic-log"],
-                    "lastCapture": last_capture,
-                    "generatedAtUtc": Self::FIXTURE_TIME_UTC
-                }),
-                png,
-            ),
-        )
+        self.op_get_diagnostics()
     }
 
     fn get_runtime_state(&self) -> Result<JsonValue, McpToolError> {
-        self.record_and_check(
-            "GetRuntimeEvidence",
-            json!({}),
-            json!({
-                "result": {
-                    "available": false,
-                    "fresh": false,
-                    "message": "synthetic unavailable evidence",
-                    "snapshot": null,
-                    "readAtUtc": Self::FIXTURE_TIME_UTC
-                }
-            }),
-        )
+        self.op_get_runtime_state()
     }
 
-    fn get_logs(&self, mod_id: Option<&str>, limit: i64) -> Result<JsonValue, McpToolError> {
-        self.record_and_check(
-            "GetModLogs",
-            json!({ "modId": mod_id, "limit": limit }),
-            json!({
-                "result": {
-                    "lines": ["synthetic-log"],
-                    "modId": mod_id,
-                    "readAtUtc": Self::FIXTURE_TIME_UTC
-                }
-            }),
-        )
+    fn get_logs(&self, query: LogQuery<'_>) -> Result<JsonValue, McpToolError> {
+        self.op_get_logs(query)
     }
 
     fn get_capabilities(&self) -> JsonValue {
-        json!({
-            "result": {
-                "schemaVersion": 2,
-                "nativeModDll": true,
-                "hostAbiVersion": 2,
-                "gamePid": self.game_pid,
-                "loaderControlReady": true,
-                "openScpExtensions": [
-                    "simoder_unlock_debug_tools",
-                    "simoder_get_bridge_telemetry",
-                    "simoder_inspect_sldelta",
-                    "simoder_eval_ui_bridge"
-                ],
-                "decoupledModToolsRegistered": self.list_external_mod_tools().len()
-            }
-        })
+        self.op_get_capabilities()
     }
 
     fn get_service_info(&self) -> JsonValue {
-        json!({
-            "result": {
-                "serverPid": self.game_pid,
-                "gamePid": self.game_pid,
-                "transport": "native-mod-dll-abi-v2"
-            }
-        })
+        self.op_get_service_info()
     }
 
     fn unlock_debug_tools(
@@ -597,70 +305,23 @@ impl HostDispatchProvider for StandardHostBackend {
         category: Option<u32>,
         ui_category: Option<u32>,
     ) -> Result<JsonValue, McpToolError> {
-        let (cat, ui_cat, payload) = build_openscp_debug_tools_descriptor(category, ui_category);
-        self.record_and_check(
-            "OpenScpUnlockDebugTools",
-            json!({ "category": cat, "uiCategory": ui_cat }),
-            payload,
-        )
+        self.op_unlock_debug_tools(category, ui_category)
     }
 
     fn get_bridge_telemetry(&self, channel: Option<&str>) -> Result<JsonValue, McpToolError> {
-        self.record_and_check(
-            "OpenScpGetBridgeTelemetry",
-            json!({ "channel": channel }),
-            build_openscp_bridge_telemetry_snapshot(channel),
-        )
+        self.op_get_bridge_telemetry(channel)
     }
 
     fn inspect_sldelta(&self, payload_hex: &str) -> Result<JsonValue, McpToolError> {
-        let (byte_len, payload) = decode_openscp_sldelta_v4_hex(payload_hex)?;
-        self.record_and_check(
-            "OpenScpInspectSlDelta",
-            json!({ "byteLength": byte_len }),
-            payload,
-        )
+        self.op_inspect_sldelta(payload_hex)
     }
 
     fn eval_ui_bridge(&self, method: &str, verb: &str) -> Result<JsonValue, McpToolError> {
-        if !method.eq_ignore_ascii_case("RequestGameData")
-            && !method.eq_ignore_ascii_case("PostGameCommand")
-        {
-            return Err(McpToolError::public(
-                "method must be 'RequestGameData' or 'PostGameCommand'",
-            ));
-        }
-        if verb.trim().is_empty() {
-            return Err(McpToolError::public("bridge verb cannot be empty"));
-        }
-        self.record_and_check(
-            "OpenScpEvalUiBridge",
-            json!({ "method": method, "verb": verb }),
-            json!({
-                "result": {
-                    "dispatched": true,
-                    "method": method,
-                    "verb": verb
-                }
-            }),
-        )
+        self.op_eval_ui_bridge(method, verb)
     }
 
     fn get_build_tools(&self, category: Option<&str>) -> Result<JsonValue, McpToolError> {
-        self.record_and_check(
-            "GetBuildTools",
-            json!({ "category": category }),
-            json!({
-                "result": {
-                    "selectedToolId": null,
-                    "categories": [
-                        { "label": "roads", "categoryId": 1577763374_u32 },
-                        { "label": "zones", "categoryId": 831766718_u32 }
-                    ],
-                    "roadDrawTypes": { "curvy": 0, "straight": 1, "grid": 2, "arc": 3, "circle": 4 }
-                }
-            }),
-        )
+        self.op_get_build_tools(category)
     }
 
     fn select_tool(
@@ -669,23 +330,7 @@ impl HostDispatchProvider for StandardHostBackend {
         deselect: bool,
         road_draw_type: Option<RoadDrawType>,
     ) -> Result<JsonValue, McpToolError> {
-        let mode_str: Option<&'static str> = road_draw_type.map(Into::into);
-        self.record_and_check(
-            "SelectTool",
-            json!({
-                "toolId": tool_id,
-                "deselect": deselect,
-                "roadDrawType": mode_str
-            }),
-            json!({
-                "result": {
-                    "requestedToolId": tool_id,
-                    "deselected": deselect && tool_id.is_none(),
-                    "selectedToolId": if deselect && tool_id.is_none() { JsonValue::Null } else { json!(tool_id) },
-                    "roadDrawType": mode_str
-                }
-            }),
-        )
+        self.op_select_tool(tool_id, deselect, road_draw_type)
     }
 
     fn move_camera(
@@ -695,17 +340,7 @@ impl HostDispatchProvider for StandardHostBackend {
         z: f64,
         rotate: Option<f64>,
     ) -> Result<JsonValue, McpToolError> {
-        self.record_and_check(
-            "MoveCamera",
-            json!({ "x": x, "y": y, "z": z, "rotate": rotate }),
-            json!({
-                "result": {
-                    "moved": true,
-                    "position": [x, y, z],
-                    "rotate": rotate
-                }
-            }),
-        )
+        self.op_move_camera(x, y, z, rotate)
     }
 
     fn build_road(
@@ -718,27 +353,7 @@ impl HostDispatchProvider for StandardHostBackend {
         end_y: f64,
         steps: u32,
     ) -> Result<JsonValue, McpToolError> {
-        let draw_str: &'static str = draw_type.into();
-        self.record_and_check(
-            "BuildRoad",
-            json!({
-                "toolId": tool_id,
-                "drawType": draw_str,
-                "startX": start_x,
-                "startY": start_y,
-                "endX": end_x,
-                "endY": end_y,
-                "steps": steps
-            }),
-            json!({
-                "result": {
-                    "completed": true,
-                    "drawType": draw_str,
-                    "toolId": tool_id,
-                    "newUnits": []
-                }
-            }),
-        )
+        self.op_build_road(tool_id, draw_type, start_x, start_y, end_x, end_y, steps)
     }
 
     fn assign_zone(
@@ -751,26 +366,7 @@ impl HostDispatchProvider for StandardHostBackend {
         end_y: f64,
         steps: u32,
     ) -> Result<JsonValue, McpToolError> {
-        let zone_str: &'static str = zone_type.into();
-        self.record_and_check(
-            "AssignZone",
-            json!({
-                "zoneType": zone_str,
-                "toolId": tool_id,
-                "startX": start_x,
-                "startY": start_y,
-                "endX": end_x,
-                "endY": end_y,
-                "steps": steps
-            }),
-            json!({
-                "result": {
-                    "completed": true,
-                    "zoneType": zone_str,
-                    "toolId": tool_id
-                }
-            }),
-        )
+        self.op_assign_zone(zone_type, tool_id, start_x, start_y, end_x, end_y, steps)
     }
 
     fn place_building(
@@ -780,23 +376,7 @@ impl HostDispatchProvider for StandardHostBackend {
         normalized_y: f64,
         rotate_steps: i32,
     ) -> Result<JsonValue, McpToolError> {
-        self.record_and_check(
-            "PlaceBuilding",
-            json!({
-                "toolId": tool_id,
-                "normalizedX": normalized_x,
-                "normalizedY": normalized_y,
-                "rotateSteps": rotate_steps
-            }),
-            json!({
-                "result": {
-                    "completed": true,
-                    "toolId": tool_id,
-                    "rotateSteps": rotate_steps,
-                    "newUnits": []
-                }
-            }),
-        )
+        self.op_place_building(tool_id, normalized_x, normalized_y, rotate_steps)
     }
 
     fn inspect_ui_tree(
@@ -806,32 +386,7 @@ impl HostDispatchProvider for StandardHostBackend {
         visible_only: bool,
         max_nodes: u32,
     ) -> Result<JsonValue, McpToolError> {
-        self.record_and_check(
-            "InspectUiTree",
-            json!({
-                "controlId": control_id,
-                "maxDepth": max_depth,
-                "visibleOnly": visible_only,
-                "maxNodes": max_nodes
-            }),
-            json!({
-                "result": {
-                    "viewport": { "width": 1280, "height": 720 },
-                    "rootControlId": control_id.unwrap_or(241896001),
-                    "nodeCount": 1,
-                    "truncated": false,
-                    "nodes": [
-                        {
-                            "depth": 0,
-                            "controlId": control_id.unwrap_or(241896001),
-                            "visible": true,
-                            "width": 300,
-                            "height": 201
-                        }
-                    ]
-                }
-            }),
-        )
+        self.op_inspect_ui_tree(control_id, max_depth, visible_only, max_nodes)
     }
 
     fn query_ui_dom(
@@ -840,48 +395,48 @@ impl HostDispatchProvider for StandardHostBackend {
         limit: u32,
         include_computed_style: bool,
     ) -> Result<JsonValue, McpToolError> {
-        self.record_and_check(
-            "QueryUiDom",
-            json!({
-                "selector": selector,
-                "limit": limit,
-                "includeComputedStyle": include_computed_style
-            }),
-            json!({
-                "result": {
-                    "viewport": { "width": 1280, "height": 720 },
-                    "selector": selector,
-                    "matchedCount": 0,
-                    "elements": []
-                }
-            }),
-        )
+        self.op_query_ui_dom(selector, limit, include_computed_style)
     }
 
     fn get_ui_state(&self) -> Result<JsonValue, McpToolError> {
-        self.record_and_check(
-            "GetSimoderUiState",
-            json!({}),
-            json!({
-                "result": {
-                    "viewport": { "width": 1280, "height": 720 },
-                    "observation": { "phase": "main_menu" },
-                    "stylesInjected": true,
-                    "slots": [],
-                    "patches": []
-                }
-            }),
-        )
+        self.op_get_ui_state()
     }
 
     fn list_external_mod_tools(&self) -> Vec<ExternalModTool> {
-        let active = self.active_mod_generations.lock();
-        self.external_tools
-            .lock()
-            .values()
-            .filter(|t| active.get(&t.meta.owner_mod_id).copied() == Some(t.meta.owner_generation))
-            .map(|t| t.meta.clone())
-            .collect()
+        self.op_list_external_mod_tools()
+    }
+
+    fn get_region_runtime(
+        &self,
+        sample_x: Option<f64>,
+        sample_y: Option<f64>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_get_region_runtime(sample_x, sample_y)
+    }
+
+    fn validate_region_mod(&self, mod_id: &str) -> Result<JsonValue, McpToolError> {
+        self.op_validate_region_mod(mod_id)
+    }
+
+    fn get_region_metadata(&self, template: Option<&str>) -> Result<JsonValue, McpToolError> {
+        self.op_get_region_metadata(template)
+    }
+
+    fn get_mod_settings(&self, mod_id: &str) -> Result<JsonValue, McpToolError> {
+        self.op_get_mod_settings(mod_id)
+    }
+
+    fn set_mod_settings(
+        &self,
+        mod_id: &str,
+        values: &serde_json::Map<String, JsonValue>,
+        merge: bool,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_set_mod_settings(mod_id, values, merge)
+    }
+
+    fn reset_mod_settings(&self, mod_id: &str) -> Result<JsonValue, McpToolError> {
+        self.op_reset_mod_settings(mod_id)
     }
 
     fn invoke_external_mod_tool(
@@ -890,22 +445,6 @@ impl HostDispatchProvider for StandardHostBackend {
         arguments: &JsonValue,
         _granted: &[String],
     ) -> Result<JsonValue, McpToolError> {
-        let active = self.active_mod_generations.lock();
-        let tools = self.external_tools.lock();
-        let Some(entry) = tools.get(tool_name) else {
-            return Err(McpToolError::public(format!(
-                "unknown or unregistered tool '{tool_name}'"
-            )));
-        };
-        if active.get(&entry.meta.owner_mod_id).copied() != Some(entry.meta.owner_generation) {
-            return Err(McpToolError::public(format!(
-                "tool '{tool_name}' belongs to a stale unloaded mod generation"
-            )));
-        }
-        let handler = Arc::clone(&entry.handler);
-        drop(tools);
-        drop(active);
-        let payload = handler(arguments)?;
-        Ok(json!({ "result": payload }))
+        self.op_invoke_external_mod_tool(tool_name, arguments, _granted)
     }
 }
