@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! JSON Schema and metadata definitions for all 38 built-in tools in [`BuiltinToolId`].
+//! JSON Schema and metadata definitions for built-in tools in [`BuiltinToolId`].
 
 use serde_json::json;
 
 use super::BuiltinToolId;
+use crate::config::{max_memory_read_bytes, max_wait_timeout_secs};
 use crate::types::{ToolAnnotations, ToolDefinition};
 
 impl BuiltinToolId {
@@ -12,42 +13,42 @@ impl BuiltinToolId {
     pub fn definition(self) -> ToolDefinition {
         let (description, input_schema, annotations) = match self {
             Self::SimCityAssignZone => (
-                "Select an RCI zoning tool (residential, commercial, industrial, or unzone) and drag across normalized viewport coordinates in an active city, returning toolZoneLots delta verification.",
+                "Request RCI zoning in a world-space area of the active Sandbox city.",
                 json!({
                     "type": "object",
                     "properties": {
                         "zoneType": {"type": "string", "enum": ["residential", "commercial", "industrial", "unzone"]},
                         "toolId": {"type": ["integer", "null"], "default": null},
-                        "startX": {"type": "number"},
-                        "startY": {"type": "number"},
-                        "endX": {"type": "number"},
-                        "endY": {"type": "number"},
+                        "worldStartX": {"type": "number"},
+                        "worldStartY": {"type": "number"},
+                        "worldEndX": {"type": "number"},
+                        "worldEndY": {"type": "number"},
                         "steps": {"type": "integer", "default": 10}
                     },
-                    "required": ["zoneType", "startX", "startY", "endX", "endY"]
+                    "required": ["zoneType", "worldStartX", "worldStartY", "worldEndX", "worldEndY"]
                 }),
                 ToolAnnotations::mutating(false, false),
             ),
             Self::SimCityBuildRoad => (
-                "Select a road tool (optional toolId) and RoadDrawType (straight, curvy, grid, arc, circle), then drag between normalized viewport coordinates to build a road segment in an active city.",
+                "Request a road in world coordinates of the active Sandbox city.",
                 json!({
                     "type": "object",
                     "properties": {
                         "toolId": {"type": ["integer", "null"], "default": null},
                         "drawType": {"type": "string", "enum": ["curvy", "straight", "grid", "arc", "circle"], "default": "straight"},
-                        "startX": {"type": "number"},
-                        "startY": {"type": "number"},
-                        "endX": {"type": "number"},
-                        "endY": {"type": "number"},
+                        "worldStartX": {"type": "number"},
+                        "worldStartY": {"type": "number"},
+                        "worldEndX": {"type": "number"},
+                        "worldEndY": {"type": "number"},
                         "steps": {"type": "integer", "default": 12}
                     },
-                    "required": ["startX", "startY", "endX", "endY"]
+                    "required": ["worldStartX", "worldStartY", "worldEndX", "worldEndY"]
                 }),
                 ToolAnnotations::mutating(false, false),
             ),
             Self::SimCityCaptureWindow => (
-                "Capture an allowlisted EA or SimCity window. Returns a native PNG image block plus capture_id, geometry, and accessible controls; use the image and capture_id before clicking.",
-                json!({"type": "object", "properties": {"target": {"type": "string", "default": "auto"}}}),
+                "Request a fresh SimCity renderer frame and captureId. Availability depends on Simoder renderer support.",
+                json!({"type": "object", "properties": {"target": {"type": "string", "enum": ["auto", "game"], "default": "auto"}}}),
                 ToolAnnotations::read_only(true),
             ),
             Self::SimCityClaimCity => (
@@ -56,19 +57,14 @@ impl BuiltinToolId {
                 ToolAnnotations::mutating(false, false),
             ),
             Self::SimCityClick => (
-                "Click a normalized point in an allowlisted window using an exact capture_id no older than ten seconds. Rejects stale or changed windows.",
+                "Request an in-game click at a normalized point in the identified Simoder frame.",
                 json!({"type": "object", "properties": {"captureId": {"type": "string"}, "normalizedX": {"type": "number"}, "normalizedY": {"type": "number"}}, "required": ["captureId", "normalizedX", "normalizedY"]}),
                 ToolAnnotations::mutating(false, false),
             ),
             Self::SimCityCloseGame => (
-                "Only on explicit user instruction: request normal SimCity exit through its verified game window. Never force terminate or automatically restart.",
+                "On explicit user instruction, save the active configured SinglePlayer Sandbox and request normal game shutdown.",
                 json!({"type": "object", "properties": {}}),
-                ToolAnnotations::mutating(true, true),
-            ),
-            Self::SimCityConfirmStage => (
-                "Confirm a visually observed startup stage using the exact fresh capture_id that supports the inference.",
-                json!({"type": "object", "properties": {"captureId": {"type": "string"}, "stage": {"type": "string"}, "confidence": {"type": "number"}, "note": {"type": ["string", "null"], "default": null}}, "required": ["captureId", "stage", "confidence"]}),
-                ToolAnnotations::read_only(true),
+                ToolAnnotations::mutating(false, true),
             ),
             Self::SimCityCreateSandboxRegion => (
                 "Create a new offline Sandbox region through native CreateRegion using an ACTIVE template ID and explicit name.",
@@ -76,7 +72,7 @@ impl BuiltinToolId {
                 ToolAnnotations::mutating(false, false),
             ),
             Self::SimCityDrag => (
-                "Drag the left mouse button between two normalized viewport coordinates in an allowlisted window using an exact capture_id no older than ten seconds.",
+                "Request an isolated in-game drag between normalized coordinates from the identified Simoder frame.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -93,7 +89,7 @@ impl BuiltinToolId {
             ),
             Self::SimCityEnterGame => (
                 "Enter the game using its native RequestUpdaterData UPDATE_COMPLETE command and wait for menu/city readiness.",
-                json!({"type": "object", "properties": {"timeoutSeconds": {"type": "integer", "default": 60}}}),
+                json!({"type": "object", "properties": {"timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": max_wait_timeout_secs(), "default": 60}}}),
                 ToolAnnotations::mutating(true, false),
             ),
             Self::SimCityGetBuildTools => (
@@ -102,7 +98,7 @@ impl BuiltinToolId {
                 ToolAnnotations::read_only(true),
             ),
             Self::SimCityGetDiagnostics => (
-                "Collect bounded startup timeline, focus/window state, overlay module names, and recent EA/Simoder log tails.",
+                "Collect bounded startup timeline, focus/window state, overlay module names, recent EA/Simoder log tails, the bounded recent region-load diagnostics ring (kind/reason/stage/regionId/cityUid/environment/code/resource/detail/line; same codes and wording as the simoder.region log contract), and the active regionRuntime snapshot (read-only, no session.mutate grant).",
                 json!({"type": "object", "properties": {}}),
                 ToolAnnotations::read_only(true),
             ),
@@ -116,6 +112,16 @@ impl BuiltinToolId {
                 json!({"type": "object", "properties": {"regionId": {"type": "integer"}}, "required": ["regionId"]}),
                 ToolAnnotations::read_only(false),
             ),
+            Self::SimCityGetRegionMetadata => (
+                "Read declared mod region metadata from the Simoder host: registered environments, allocated claim-template entries, and per-city deposit ratings (coal/ore/oil/water) for Claim City. Reports ModSettings storage metadata (simoder/mod-settings/<modId>/settings.toon); use simoder_get_mod_settings, simoder_set_mod_settings, and simoder_reset_mod_settings for per-mod settings.",
+                json!({"type": "object", "properties": {"template": {"type": ["string", "null"], "default": null}}}),
+                ToolAnnotations::read_only(true),
+            ),
+            Self::SimCityGetRegionRuntime => (
+                "Inspect active Simoder region-engine runtime parameters (environment, PlayArea, ecoSide, physicsFace, controlMap4Cpu/physicsFace stride, external cZoningGrid dimensions, 0x0469A3F7 shader isolation status) and live game-thread terrain height buffers (CPU physics height, F0 original height, and per-city water level plane) plus F0 coordinate indices at optional (sampleX, sampleY). Fails closed when terrain is unloaded or outside the live x86 render loop.",
+                json!({"type": "object", "properties": {"sampleX": {"type": ["number", "null"], "default": null}, "sampleY": {"type": ["number", "null"], "default": null}}}),
+                ToolAnnotations::read_only(true),
+            ),
             Self::SimCityGetRegionTemplates => (
                 "Read the game's native RegionTemplates data. Use an actual ACTIVE template key in Sandbox creation.",
                 json!({"type": "object", "properties": {}}),
@@ -127,7 +133,7 @@ impl BuiltinToolId {
                 ToolAnnotations::read_only(false),
             ),
             Self::SimCityGetStartupState => (
-                "Read the current SimCity startup state without launching, clicking, typing, terminating, or restarting anything.",
+                "Read the current SimCity startup state without launching, clicking, typing, terminating, or restarting anything. Distinguishes frontendLoading from cityLoading, includes details (stageSinceMs, stalledSeconds, and observed launcherPreload/network fields when provided) plus allowedTools for the current stage. loadingFinalized applies only to city simulation (may be false in mainMenu).",
                 json!({"type": "object", "properties": {}}),
                 ToolAnnotations::read_only(true),
             ),
@@ -147,18 +153,27 @@ impl BuiltinToolId {
                 ToolAnnotations::read_only(true),
             ),
             Self::SimCityLoadCity => (
-                "Load a claimed Sandbox city using native loadGame and await isLoadingFinalized plus matching activeBoxId, ActiveCityUID and RegionID.",
-                json!({"type": "object", "properties": {"regionId": {"type": "integer"}, "cityId": {"type": "integer"}, "timeoutSeconds": {"type": "integer", "default": 90}}, "required": ["regionId", "cityId"]}),
+                "Load a claimed Sandbox city using native loadGame and await isLoadingFinalized plus matching activeBoxId, ActiveCityUID and RegionID. Outside the configured automation scope the host may open an in-game consent prompt and return a `pendingConsent` receipt (state pending); retry the same call with `consentId` to poll, and once allowed the host consumes the one-shot consent and loads the city. Denied/timeout/revoked/consumed returns a readable failure; the tool never auto-retries the mutation.",
+                json!({"type": "object", "properties": {"regionId": {"type": "integer"}, "cityId": {"type": "integer"}, "cityUid": {"type": ["integer", "null"], "minimum": 1}, "consentId": {"type": ["string", "null"], "maxLength": 64, "description": "Consent id from a prior pendingConsent receipt; retry with it to poll/consume."}, "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": max_wait_timeout_secs(), "default": 90}}, "required": ["regionId", "cityId"]}),
+                ToolAnnotations::mutating(false, false),
+            ),
+            Self::SimCitySaveCity | Self::SimCityReturnToMenu => (
+                if self == Self::SimCitySaveCity {
+                    "Save the active configured SinglePlayer Sandbox city and report the engine's save confirmation."
+                } else {
+                    "Save the active configured SinglePlayer Sandbox city, then return to the menu after a fresh authorization check."
+                },
+                json!({"type": "object", "properties": {"timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": max_wait_timeout_secs(), "default": 60}}}),
                 ToolAnnotations::mutating(false, false),
             ),
             Self::SimCityMoveCamera => (
-                "Move and optionally rotate the active city camera immediately using PostGameCommand camera/immediate/true/move/x,y,z.",
+                "Queue a camera move in the configured SinglePlayer Sandbox and return the observed pose.",
                 json!({"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "rotate": {"type": ["number", "null"], "default": null}}, "required": ["x", "y", "z"]}),
                 ToolAnnotations::mutating(true, false),
             ),
             Self::SimCityPlaceBuilding => (
-                "Select a building/plop tool by toolId, optionally rotate using ',' or '.', click normalized viewport coordinates, and report newly spawned unit references.",
-                json!({"type": "object", "properties": {"toolId": {"type": "integer"}, "normalizedX": {"type": "number"}, "normalizedY": {"type": "number"}, "rotateSteps": {"type": "integer", "default": 0}}, "required": ["toolId", "normalizedX", "normalizedY"]}),
+                "Request a building at a world position with explicit game rotation.",
+                json!({"type": "object", "properties": {"toolId": {"type": "integer"}, "worldX": {"type": "number"}, "worldY": {"type": "number"}, "rotateSteps": {"type": "integer", "default": 0}}, "required": ["toolId", "worldX", "worldY"]}),
                 ToolAnnotations::mutating(false, false),
             ),
             Self::SimCityQueryUiDom => (
@@ -167,34 +182,29 @@ impl BuiltinToolId {
                 ToolAnnotations::read_only(true),
             ),
             Self::SimCitySelectTool => (
-                "Select (or deselect) a SimCity build/demolish tool ID via PostGameCommand selectTool/deselecttool and optionally set RoadDrawType.",
-                json!({"type": "object", "properties": {"toolId": {"type": ["integer", "null"], "default": null}, "deselect": {"type": "boolean", "default": false}, "roadDrawType": {"type": ["string", "null"], "enum": ["curvy", "straight", "grid", "arc", "circle", null], "default": null}}}),
-                ToolAnnotations::mutating(true, false),
-            ),
-            Self::SimCitySendKey => (
-                "Send exactly one Escape, Enter, or Space key to an allowlisted EA or SimCity window.",
-                json!({"type": "object", "properties": {"target": {"type": "string"}, "key": {"type": "string", "enum": ["Escape", "Enter", "Space"]}}, "required": ["target", "key"]}),
+                "Queue selection of a visible, unlocked tool in the configured SinglePlayer Sandbox, or clear the current selection.",
+                json!({"type": "object", "properties": {"toolId": {"type": ["integer", "null"], "minimum": 1, "maximum": 4294967295u64, "default": null}, "deselect": {"type": "boolean", "default": false}, "roadDrawType": {"type": ["string", "null"], "enum": ["curvy", "straight", "grid", "arc", "circle", null], "default": null}}}),
                 ToolAnnotations::mutating(false, false),
             ),
             Self::SimCitySkipIntro => (
-                "Skip the intro via the native game UI StopIntroMovie callback and suppress a pending intro in the current launcher.",
+                "Request Simoder-Base’s 'intro.skip' UI action through the generic host ui-action transport (Base owns the intro-skip behavior).",
                 json!({"type": "object", "properties": {}}),
                 ToolAnnotations::mutating(true, false),
             ),
             Self::SimCityStartSession => (
-                "Start through EA App or observe the running game. mode is Continue, or Play with exact visible regionName and cityName.",
+                "Resolve an exact claimed Sandbox city in the running process and confirm its identity. Loading a different city requires a confirmed offline mainMenu and Simoder's scoped load capability; if the game is at launcherPlay call simcity_enter_game first, or at intro call simcity_skip_intro (precondition denials return structuredContent.error with nextTool).",
                 json!({"type": "object", "properties": {"mode": {"type": "string", "enum": ["Continue", "Play"]}, "regionName": {"type": ["string", "null"], "default": null}, "cityName": {"type": ["string", "null"], "default": null}}, "required": ["mode"]}),
                 ToolAnnotations::mutating(false, false),
             ),
             Self::SimCityWaitForStage => (
-                "Wait between 1 and 300 seconds for a target stage, returning early for failure, required human action, or suspected Infinite Loading.",
-                json!({"type": "object", "properties": {"stage": {"type": "string"}, "timeoutSeconds": {"type": "integer"}}, "required": ["stage", "timeoutSeconds"]}),
+                "Wait between 1 and 300 seconds by default (raise up to 3600 with SIMODER_MCP_MAX_WAIT_TIMEOUT_SECS) for a target stage, returning early with structuredContent.error for requires_stage (with nextTool), requires_human_action, or stalled (suspectedInfiniteLoading with stage and stalledSeconds; never force-kills).",
+                json!({"type": "object", "properties": {"stage": {"type": "string"}, "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": max_wait_timeout_secs()}}, "required": ["stage", "timeoutSeconds"]}),
                 ToolAnnotations::read_only(true),
             ),
             Self::SimoderEvalUiBridge => (
-                "Dispatch a validated RequestGameData or PostGameCommand operation across the Backend <-> Frontend EAWebKit bridge (OpenSCP).",
-                json!({"type": "object", "properties": {"method": {"type": "string", "enum": ["RequestGameData", "PostGameCommand"]}, "verb": {"type": "string"}}, "required": ["method", "verb"]}),
-                ToolAnnotations::mutating(false, false),
+                "Read an allowlisted game-data value through the Simoder host. method must be RequestGameData.",
+                json!({"type": "object", "properties": {"method": {"type": "string", "enum": ["RequestGameData"]}, "verb": {"type": "string"}}, "required": ["method", "verb"]}),
+                ToolAnnotations::read_only(false),
             ),
             Self::SimoderExportGameCode => (
                 "Export a PE analysis artifact to the game's fixed Simoder log directory for REA/Ghidra analysis.",
@@ -202,7 +212,7 @@ impl BuiltinToolId {
                 ToolAnnotations::mutating(false, false),
             ),
             Self::SimoderGetBridgeTelemetry => (
-                "Inspect the 14-channel Backend <-> Frontend EAWebKit bridge observer, BridgeTime simulation clock/pause state, and CaptureQualityReport (OpenSCP).",
+                "Inspect bounded EAWebKit JavaScript bridge observations, available hook coverage, capture quality, and observed clock/pause state.",
                 json!({"type": "object", "properties": {"channel": {"type": ["string", "null"], "default": null}}}),
                 ToolAnnotations::read_only(true),
             ),
@@ -216,9 +226,45 @@ impl BuiltinToolId {
                 json!({"type": "object", "properties": {}}),
                 ToolAnnotations::read_only(true),
             ),
+            Self::SimoderGetGameOperation => (
+                "Inspect a submitted command's dispatch state, or check a capture's session, freshness and window geometry binding.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "operationId": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
+                        "captureId": {"type": "string", "pattern": "^[0-9a-f]{16}$"}
+                    },
+                    "oneOf": [{"required": ["operationId"]}, {"required": ["captureId"]}]
+                }),
+                ToolAnnotations::read_only(true),
+            ),
+            Self::SimoderGetModSettings => (
+                "Read one mod's persisted TOON settings (simoder/mod-settings/<modId>/settings.toon) through the Simoder host contract without duplicating validation logic in MCP.",
+                json!({"type": "object", "properties": {"modId": {"type": "string"}}, "required": ["modId"]}),
+                ToolAnnotations::read_only(true),
+            ),
+            Self::SimoderSetModSettings => (
+                "Replace or merge one mod's persisted TOON settings (simoder/mod-settings/<modId>/settings.toon) atomically through Simoder's owner-bound host contract (requires session.mutate).",
+                json!({"type": "object", "properties": {"modId": {"type": "string"}, "values": {"type": "object"}, "merge": {"type": "boolean", "default": false}}, "required": ["modId", "values"]}),
+                ToolAnnotations::mutating(false, true),
+            ),
+            Self::SimoderResetModSettings => (
+                "Reset one mod's persisted TOON settings (remove simoder/mod-settings/<modId>/settings.toon) through Simoder's owner-bound host contract (requires session.mutate).",
+                json!({"type": "object", "properties": {"modId": {"type": "string"}}, "required": ["modId"]}),
+                ToolAnnotations::mutating(true, true),
+            ),
             Self::SimoderGetLogs => (
-                "Read up to 200 recent Simoder log lines, optionally filtering one exact mod ID.",
-                json!({"type": "object", "properties": {"modId": {"type": ["string", "null"], "default": null}, "limit": {"type": "integer", "default": 80}}}),
+                "Read up to 200 recent Simoder log lines, optionally filtering by exact modId, minimum level (trace, debug, info, warn, error; case-insensitive), bracketed source tag, and substring contains; all filters apply before limit.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "modId": {"type": ["string", "null"], "default": null},
+                        "limit": {"type": "integer", "default": 80},
+                        "level": {"type": ["string", "null"], "default": null, "enum": ["trace", "debug", "info", "warn", "error", null]},
+                        "source": {"type": ["string", "null"], "default": null},
+                        "contains": {"type": ["string", "null"], "default": null}
+                    }
+                }),
                 ToolAnnotations::read_only(true),
             ),
             Self::SimoderGetRuntimeState => (
@@ -242,8 +288,8 @@ impl BuiltinToolId {
                 ToolAnnotations::read_only(true),
             ),
             Self::SimoderReadGameMemory => (
-                "Read 1..65536 bytes at an exact hexadecimal virtual address in the owning game's 32-bit address space.",
-                json!({"type": "object", "properties": {"address": {"type": "string"}, "length": {"type": "integer"}}, "required": ["address", "length"]}),
+                "Read 1..1048576 bytes by default (raise up to 16777216 with SIMODER_MCP_MAX_MEMORY_READ_BYTES) at an exact hexadecimal virtual address in the owning game's 32-bit address space.",
+                json!({"type": "object", "properties": {"address": {"type": "string"}, "length": {"type": "integer", "minimum": 1, "maximum": max_memory_read_bytes()}}, "required": ["address", "length"]}),
                 ToolAnnotations::read_only(false),
             ),
             Self::SimoderSetModEnabled => (
@@ -251,8 +297,13 @@ impl BuiltinToolId {
                 json!({"type": "object", "properties": {"modId": {"type": "string"}, "enabled": {"type": "boolean"}}, "required": ["modId", "enabled"]}),
                 ToolAnnotations::mutating(false, false),
             ),
+            Self::SimoderValidateRegionMod => (
+                "Validate one installed Schema 4 region mod through Simoder's single-source validator (load_region_mod) and return the exact RuleId findings without duplicating validation logic in MCP.",
+                json!({"type": "object", "properties": {"modId": {"type": "string"}}, "required": ["modId"]}),
+                ToolAnnotations::read_only(true),
+            ),
             Self::SimoderUnlockDebugTools => (
-                "Build the in-place 4-byte DBPF property patch overlay unlocking SimCity's three retail development tools (0x53B77423, 0xA2AA4268, 0xB65E1F2E) via OpenSCP sc-properties::debug_tools.",
+                "Request an overlay for three retail development-tool menu properties. The host builds and mounts the patches in RAM and reports whether the tools became selectable; property patches alone do not prove executable tool implementations exist. A category or uiCategory of 0 (or null) selects the retail default.",
                 json!({"type": "object", "properties": {"category": {"type": ["integer", "null"], "default": null}, "uiCategory": {"type": ["integer", "null"], "default": null}}}),
                 ToolAnnotations::mutating(true, false),
             ),

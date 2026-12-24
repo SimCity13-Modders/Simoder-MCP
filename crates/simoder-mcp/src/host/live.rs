@@ -2,14 +2,13 @@
 
 //! Live in-process host backend ([`LiveHostBackend`]) backed by actual Simoder files (`logs/`, `config.toon`,
 //! `state.toon`, `native_trust.toon`, `mods/`), Win32 module enumeration, checked process memory reads,
-//! real window PNG captures, Win32 viewport input, and `EAWebKit` semantic JS execution via ABI v2.
+//! and background game operations through Simoder’s semantic host table.
 
-use std::fs::{self, File};
 use std::collections::VecDeque;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,272 +17,152 @@ use serde_json::{Value as JsonValue, json};
 use sha2::{Digest, Sha256};
 
 use super::live_session::{
-    eval_router_op, execute_native_session, map_native_phase_to_stage,
+    eval_router_op, execute_native_session, is_loaded_city, parse_operation_reply,
+    resolve_session_target,
 };
 use super::live_util::{format_utc_now, parse_hex_address, scan_mod_summaries};
 use super::{
-    ExternalModTool, HostDispatchProvider, HostExternalToolsBridge, HostLogFn, StandardHostBackend,
-    UiJsEvalFn,
+    ExternalModTool, GameOperationFn, HostDispatchProvider, HostExternalToolsBridge, HostLogFn,
+    LogQuery, StandardHostBackend,
 };
-use crate::config::{DEFAULT_LOG_TAIL_LINES, MAX_LOG_TAIL_LINES, MAX_MEMORY_READ_BYTES};
+use crate::auth::ExecutionPermit;
+use crate::config::{DEFAULT_LOG_TAIL_LINES, MAX_LOG_TAIL_LINES, max_memory_read_bytes};
 use crate::types::{
-    AllowedKey, LaunchMode, McpToolError, NativeSessionRequest, RoadDrawType, StartupStage,
-    ZoneType,
+    AllowedKey, LaunchMode, McpToolError, NativeSessionOperation, NativeSessionRequest,
+    RoadDrawType, StartupStage, ZoneType,
 };
 
-const CAPTURE_FRESHNESS_LIMIT: Duration = Duration::from_secs(30);
+mod actions;
+mod builder;
+mod mods;
+mod observe;
+mod session;
+mod support;
+
 /// A host-owned operation that changes the active mod lifecycle state.
 pub(crate) type ModControlFn = Arc<dyn Fn(&str, bool) -> Result<(), String> + Send + Sync>;
 /// Read the loader's current mod snapshot.
 pub(crate) type RuntimeSnapshotFn = Arc<dyn Fn() -> Result<JsonValue, String> + Send + Sync>;
+/// Install the retail debug-tool overlay through the host's v5 capability (`ABI v5`).
+pub(crate) type DebugToolOverlayFn =
+    Arc<dyn Fn(Option<u32>, Option<u32>) -> Result<JsonValue, String> + Send + Sync>;
 pub(super) const ROUTER_TIMEOUT_MS: u32 = 8_000;
 
-struct CachedCapture {
-    capture_id: String,
-    hwnd: usize,
-    captured_at: Instant,
-    metadata: JsonValue,
-    png_base64: String,
-}
+/// Operation-contract version this client understands.
+///
+/// The host advertises it once through `capabilities`. Owner-bound operations are only dispatched to
+/// a host whose contract version is at least this value; older hosts keep their observation tools and
+/// report every owner-bound tool as unavailable with the concrete version they advertised.
+pub(super) const CLIENT_CONTRACT_VERSION: u64 = 1;
+
+/// How long one request waits for another request's owning-thread operation before it is refused.
+///
+/// The wait is bounded so a second client can never hold its HTTP connection behind a slow or stuck
+/// game-thread read.
+const SESSION_LOCK_TIMEOUT: Duration = Duration::from_millis(2_000);
 
 /// Live [`HostDispatchProvider`] serving real host logs, mod runtime files, process modules,
-/// process memory inspection, Win32 window captures/input, and live `EAWebKit` semantic JS actions.
+/// process memory inspection, and host-owned game operations.
 pub struct LiveHostBackend {
     pub(super) game_pid: u32,
     game_root: Option<PathBuf>,
-    pub(super) js_bridge: Option<UiJsEvalFn>,
+    pub(super) game_operations: Option<GameOperationFn>,
+    pub(super) authorized_operations: Option<super::AuthorizedGameOperationFn>,
+    /// Contract version the host advertised once; `None` until the handshake reply is read.
+    host_contract: std::sync::OnceLock<Option<u64>>,
     host_log: Option<HostLogFn>,
     external_tools: Option<HostExternalToolsBridge>,
     mod_control: Option<ModControlFn>,
     runtime_snapshot: Option<RuntimeSnapshotFn>,
+    debug_tool_overlay: Option<DebugToolOverlayFn>,
     fallback: StandardHostBackend,
     pub(super) session_mutex: Mutex<()>,
-    capture_seq: AtomicU64,
-    last_capture: Mutex<Option<CachedCapture>>,
+    stage_tracker: Mutex<super::startup_state::StageTracker>,
+    stall_threshold_secs: u64,
 }
 
 impl LiveHostBackend {
-    /// Construct a [`LiveHostBackend`] bound to `game_pid` and optional `<game_root>` without a JS bridge.
-    pub fn new(game_pid: u32, game_root: Option<PathBuf>) -> Self {
-        Self::with_js_bridge(game_pid, game_root, None)
-    }
-
-    /// Construct a [`LiveHostBackend`] bound to `game_pid`, optional `<game_root>`, and ABI v2 `js_bridge`.
-    pub fn with_js_bridge(
-        game_pid: u32,
-        game_root: Option<PathBuf>,
-        js_bridge: Option<UiJsEvalFn>,
-    ) -> Self {
-        Self {
-            game_pid,
-            game_root,
-            js_bridge,
-            host_log: None,
-            external_tools: None,
-            mod_control: None,
-            runtime_snapshot: None,
-            fallback: StandardHostBackend::new(game_pid),
-            session_mutex: Mutex::new(()),
-            capture_seq: AtomicU64::new(1),
-            last_capture: Mutex::new(None),
-        }
-    }
-
-    /// Attach the negotiated loader lifecycle callback.
-    pub(crate) fn with_mod_control(mut self, control: Option<ModControlFn>) -> Self {
-        self.mod_control = control;
-        self
-    }
-
-    /// Attach the negotiated loader snapshot callback.
-    pub(crate) fn with_runtime_snapshot(mut self, snapshot: Option<RuntimeSnapshotFn>) -> Self {
-        self.runtime_snapshot = snapshot;
-        self
-    }
-
-    /// Attach an optional [`HostLogFn`] forwarding MCP events into `Simoder`'s console pipeline.
-    pub fn with_host_log(mut self, host_log: Option<HostLogFn>) -> Self {
-        self.host_log = host_log;
-        self
-    }
-
-    /// Attach an optional [`HostExternalToolsBridge`] for `Simoder` host-registered mod tools.
-    pub fn with_external_tools(
-        mut self,
-        external_tools: Option<HostExternalToolsBridge>,
-    ) -> Self {
-        self.external_tools = external_tools;
-        self
-    }
-
     /// Borrow the underlying [`StandardHostBackend`] (for decoupled mod tool registration).
     pub const fn fallback(&self) -> &StandardHostBackend {
         &self.fallback
     }
+}
 
-    fn simoder_dir(&self) -> Option<PathBuf> {
-        self.game_root.as_ref().map(|root| root.join("simoder"))
-    }
-
-    fn capture_live_window_impl(&self, target: &str) -> Result<(JsonValue, String), McpToolError> {
-        #[cfg(windows)]
-        {
-            let (win, png_base64) =
-                super::win32_live::capture_process_window_for_target(self.game_pid, target)
-                    .map_err(McpToolError::public)?;
-            let seq = self.capture_seq.fetch_add(1, Ordering::Relaxed);
-            let capture_id = format!("live-cap-{}-{seq}", self.game_pid);
-            let captured_at_utc = format_utc_now();
-            let metadata = json!({
-                "captureId": capture_id,
-                "capturedAtUtc": captured_at_utc,
-                "window": {
-                    "handle": win.handle,
-                    "processId": win.process_id,
-                    "processName": "SimCity.exe",
-                    "title": win.title,
-                    "left": win.left,
-                    "top": win.top,
-                    "width": win.width,
-                    "height": win.height,
-                    "clientLeft": win.client_left,
-                    "clientTop": win.client_top,
-                    "clientWidth": win.client_width,
-                    "clientHeight": win.client_height,
-                    "isForeground": win.is_foreground,
-                    "isAllowed": true
-                },
-                "accessibleControls": []
-            });
-            *self.last_capture.lock() = Some(CachedCapture {
-                capture_id,
-                hwnd: win.handle,
-                captured_at: Instant::now(),
-                metadata: metadata.clone(),
-                png_base64: png_base64.clone(),
-            });
-            Ok((metadata, png_base64))
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = &self.capture_seq;
-            Err(McpToolError::public(
-                "window capture is only supported on Windows hosts",
-            ))
-        }
-    }
+/// Extract the host-issued frame identity and image payload used by MCP.
+fn decode_frame_result(frame: &JsonValue) -> Result<(JsonValue, String), McpToolError> {
+    let png = frame
+        .get("pngBase64")
+        .and_then(JsonValue::as_str)
+        .filter(|data| !data.is_empty())
+        .ok_or(McpToolError::NoFrame)?;
+    let metadata = frame
+        .get("metadata")
+        .filter(|metadata| {
+            metadata
+                .get("captureId")
+                .and_then(JsonValue::as_str)
+                .is_some()
+        })
+        .ok_or_else(|| {
+            McpToolError::public("Simoder returned a frame without a capture identity")
+        })?;
+    Ok((metadata.clone(), png.to_owned()))
 }
 
 impl HostDispatchProvider for LiveHostBackend {
+    fn game_operation_routes(&self) -> Option<Vec<String>> {
+        self.op_game_operation_routes()
+    }
+
     fn native_session(&self, request: NativeSessionRequest) -> Result<JsonValue, McpToolError> {
-        let _guard = self.session_mutex.lock();
-        execute_native_session(
-            self.js_bridge.as_ref(),
-            self.game_pid,
-            request,
-            &format_utc_now,
-        )
+        self.op_native_session(request)
+    }
+
+    fn native_session_authorized(
+        &self,
+        request: NativeSessionRequest,
+        permit: &ExecutionPermit<'_>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_native_session_authorized(request, permit)
+    }
+
+    fn game_operation_status(
+        &self,
+        operation_id: &str,
+        permit: &ExecutionPermit<'_>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_game_operation_status(operation_id, permit)
     }
 
     fn read_game_memory(&self, address: &str, length: i64) -> Result<JsonValue, McpToolError> {
-        if length <= 0 || length > MAX_MEMORY_READ_BYTES {
-            return Err(McpToolError::public(format!(
-                "length {length} out of bounds 1..={MAX_MEMORY_READ_BYTES}"
-            )));
-        }
-        let parsed = parse_hex_address(address)?;
-        #[cfg(windows)]
-        {
-            let bytes = super::win32_live::read_process_memory_checked(parsed, length as usize)
-                .map_err(McpToolError::public)?;
-            let digest = hex::encode(Sha256::digest(&bytes));
-            Ok(json!({
-                "processId": self.game_pid,
-                "address": format!("0x{parsed:08X}"),
-                "length": bytes.len(),
-                "hex": hex::encode(&bytes),
-                "sha256": digest,
-                "readAtUtc": format_utc_now()
-            }))
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = parsed;
-            Err(McpToolError::public(
-                "live memory inspection is only supported on Windows",
-            ))
-        }
+        self.op_read_game_memory(address, length)
     }
 
     fn get_game_modules(&self) -> Result<JsonValue, McpToolError> {
-        #[cfg(windows)]
-        {
-            let modules = super::win32_live::enumerate_process_modules(self.game_pid)
-                .map_err(McpToolError::public)?;
-            let projected: Vec<JsonValue> = modules
-                .into_iter()
-                .map(|m| {
-                    json!({
-                        "name": m.name,
-                        "path": m.path,
-                        "baseAddress": format!("0x{:08X}", m.base_address),
-                        "imageSize": m.image_size
-                    })
-                })
-                .collect();
-            Ok(json!({
-                "result": {
-                    "processId": self.game_pid,
-                    "observedAtUtc": format_utc_now(),
-                    "modules": projected
-                }
-            }))
-        }
-        #[cfg(not(windows))]
-        {
-            Err(McpToolError::public(
-                "module enumeration is only supported on Windows",
-            ))
-        }
+        self.op_get_game_modules()
     }
 
     fn export_game_code(&self) -> Result<JsonValue, McpToolError> {
-        Err(McpToolError::public(
-            "Live game-code export is unavailable: no host capture capability is connected",
-        ))
+        self.op_export_game_code()
     }
 
     fn log_event(&self, level: &str, source: &str, message: &str) {
-        if let Some(cb) = &self.host_log {
-            cb(level, source, message);
-        }
+        self.op_log_event(level, source, message)
     }
 
     fn set_mod_enabled(&self, mod_id: &str, enabled: bool) -> Result<JsonValue, McpToolError> {
-        let control = self.mod_control.as_ref().ok_or_else(|| McpToolError::public("Live mod control is unavailable: no host mod-control capability is connected"))?;
-        control(mod_id, enabled).map_err(McpToolError::public)?;
-        Ok(json!({ "result": { "modId": mod_id, "enabled": enabled, "scope": "global", "note": "Region overrides and asynchronous script initialization can change the effective runtime state." } }))
+        self.op_set_mod_enabled(mod_id, enabled)
     }
 
     fn close_game(&self) -> Result<JsonValue, McpToolError> {
-        #[cfg(windows)]
-        {
-            let target = super::win32_live::select_game_window(self.game_pid)
-                .map_err(McpToolError::public)?;
-            let requested = super::win32_live::post_close_window(target.handle);
-            Ok(json!({
-                "result": {
-                    "requested": requested,
-                    "status": if requested { "close_queued" } else { "post_failed" },
-                    "processId": self.game_pid,
-                    "note": "Normal exit requested via WM_CLOSE without force termination."
-                }
-            }))
-        }
-        #[cfg(not(windows))]
-        {
-            Err(McpToolError::public("Live game close is only supported on Windows"))
-        }
+        self.op_close_game()
+    }
+
+    fn close_game_authorized(
+        &self,
+        permit: &ExecutionPermit<'_>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_close_game_authorized(permit)
     }
 
     fn start_session(
@@ -292,78 +171,41 @@ impl HostDispatchProvider for LiveHostBackend {
         region_name: Option<&str>,
         city_name: Option<&str>,
     ) -> Result<JsonValue, McpToolError> {
-        let mut state = self.get_startup_state()?;
-        let mode_str: &'static str = mode.into();
-        state["target"]["mode"] = json!(mode_str.to_ascii_lowercase());
-        if let Some(region) = region_name {
-            state["target"]["regionName"] = json!(region);
-        }
-        if let Some(city) = city_name {
-            state["target"]["cityName"] = json!(city);
-        }
-        state["alreadyRunning"] = json!(true);
-        Ok(state)
+        self.op_start_session(mode, region_name, city_name)
+    }
+
+    fn start_session_authorized(
+        &self,
+        mode: LaunchMode,
+        region_name: Option<&str>,
+        city_name: Option<&str>,
+        permit: &ExecutionPermit<'_>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_start_session_authorized(mode, region_name, city_name, permit)
     }
 
     fn get_startup_state(&self) -> Result<JsonValue, McpToolError> {
-        #[cfg(windows)]
-        let windows = super::win32_live::list_process_windows(self.game_pid);
-        #[cfg(not(windows))]
-        let windows: Vec<()> = Vec::new();
-
-        #[cfg(windows)]
-        let projected_windows: Vec<JsonValue> = windows
-            .iter()
-            .map(|w| {
-                json!({
-                    "handle": w.handle,
-                    "processId": w.process_id,
-                    "title": w.title,
-                    "width": w.width,
-                    "height": w.height,
-                    "isForeground": w.is_foreground
-                })
-            })
-            .collect();
-        #[cfg(not(windows))]
-        let projected_windows: Vec<JsonValue> = Vec::new();
-
-        let native_obs = self
-            .js_bridge
-            .as_ref()
-            .and_then(|_| eval_router_op(self.js_bridge.as_ref(), json!({"op": "observe"}), 2_000).ok());
-
-        let stage_enum = native_obs
-            .as_ref()
-            .and_then(map_native_phase_to_stage)
-            .unwrap_or(if projected_windows.is_empty() {
-                StartupStage::GameStarting
-            } else {
-                StartupStage::MainMenu
-            });
-        let stage_val = serde_json::to_value(stage_enum).unwrap_or_else(|_| json!("mainMenu"));
-
-        Ok(json!({
-            "sessionId": format!("live-pid-{}", self.game_pid),
-            "target": {
-                "mode": "observe",
-                "gamePid": self.game_pid,
-                "gameRoot": self.game_root.as_ref().map(|p| p.display().to_string()),
-            },
-            "stage": stage_val,
-            "source": "nativeObservation",
-            "confidence": 1,
-            "humanAction": null,
-            "nativeObservation": native_obs,
-            "updatedAtUtc": format_utc_now(),
-            "processes": [{ "pid": self.game_pid, "name": "SimCity.exe" }],
-            "windows": projected_windows,
-            "timeline": []
-        }))
+        self.op_get_startup_state()
     }
 
     fn capture_window(&self, target: &str) -> Result<(JsonValue, String), McpToolError> {
-        self.capture_live_window_impl(target)
+        self.op_capture_window(target)
+    }
+
+    fn capture_window_authorized(
+        &self,
+        target: &str,
+        permit: &ExecutionPermit<'_>,
+    ) -> Result<(JsonValue, String), McpToolError> {
+        self.op_capture_window_authorized(target, permit)
+    }
+
+    fn capture_status(
+        &self,
+        capture_id: &str,
+        permit: &ExecutionPermit<'_>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_capture_status(capture_id, permit)
     }
 
     fn click(
@@ -372,178 +214,33 @@ impl HostDispatchProvider for LiveHostBackend {
         normalized_x: f64,
         normalized_y: f64,
     ) -> Result<JsonValue, McpToolError> {
-        if !normalized_x.is_finite()
-            || !normalized_y.is_finite()
-            || !(0.0..=1.0).contains(&normalized_x)
-            || !(0.0..=1.0).contains(&normalized_y)
-        {
-            return Err(McpToolError::public(
-                "normalizedX and normalizedY must be finite values within 0.0..=1.0",
-            ));
-        }
-
-        let hwnd = {
-            let guard = self.last_capture.lock();
-            let Some(cap) = guard.as_ref() else {
-                return Err(McpToolError::public(
-                    "capture_id unknown: call simcity_capture_window before clicking",
-                ));
-            };
-            if cap.capture_id != capture_id {
-                return Err(McpToolError::public(format!(
-                    "stale or mismatched captureId '{capture_id}' (latest is '{}')",
-                    cap.capture_id
-                )));
-            }
-            if cap.captured_at.elapsed() > CAPTURE_FRESHNESS_LIMIT {
-                return Err(McpToolError::public(format!(
-                    "captureId '{capture_id}' expired (>30s old); capture again before clicking"
-                )));
-            }
-            cap.hwnd
-        };
-
-        #[cfg(windows)]
-        {
-            let (cx, cy) =
-                super::win32_live::send_client_click(self.game_pid, hwnd, normalized_x, normalized_y)
-                    .map_err(McpToolError::public)?;
-            Ok(json!({
-                "result": {
-                    "accepted": true,
-                    "captureId": capture_id,
-                    "clientX": cx,
-                    "clientY": cy,
-                    "mechanism": "win32-postmessage"
-                }
-            }))
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = hwnd;
-            Err(McpToolError::public(
-                "window click injection is only supported on Windows hosts",
-            ))
-        }
+        self.op_click(capture_id, normalized_x, normalized_y)
     }
 
     fn drag(
         &self,
         capture_id: &str,
-        start_x: f64,
-        start_y: f64,
-        end_x: f64,
-        end_y: f64,
+        sx: f64,
+        sy: f64,
+        ex: f64,
+        ey: f64,
         steps: u32,
     ) -> Result<JsonValue, McpToolError> {
-        for val in [start_x, start_y, end_x, end_y] {
-            if !val.is_finite() || !(0.0..=1.0).contains(&val) {
-                return Err(McpToolError::public(
-                    "startX, startY, endX, and endY must be finite values within 0.0..=1.0",
-                ));
-            }
-        }
-
-        let hwnd = {
-            let guard = self.last_capture.lock();
-            let Some(cap) = guard.as_ref() else {
-                return Err(McpToolError::public(
-                    "capture_id unknown: call simcity_capture_window before dragging",
-                ));
-            };
-            if cap.capture_id != capture_id {
-                return Err(McpToolError::public(format!(
-                    "stale or mismatched captureId '{capture_id}' (latest is '{}')",
-                    cap.capture_id
-                )));
-            }
-            if cap.captured_at.elapsed() > CAPTURE_FRESHNESS_LIMIT {
-                return Err(McpToolError::public(format!(
-                    "captureId '{capture_id}' expired (>30s old); capture again before dragging"
-                )));
-            }
-            cap.hwnd
-        };
-
-        #[cfg(windows)]
-        {
-            let clamped_steps = steps.clamp(4, 40);
-            let ((sx, sy), (ex, ey)) = super::win32_live::send_client_drag(
-                self.game_pid,
-                hwnd,
-                start_x,
-                start_y,
-                end_x,
-                end_y,
-                clamped_steps,
-            )
-            .map_err(McpToolError::public)?;
-            Ok(json!({
-                "result": {
-                    "accepted": true,
-                    "captureId": capture_id,
-                    "startClientX": sx,
-                    "startClientY": sy,
-                    "endClientX": ex,
-                    "endClientY": ey,
-                    "steps": clamped_steps,
-                    "mechanism": "win32-postmessage-drag"
-                }
-            }))
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (hwnd, steps);
-            Err(McpToolError::public(
-                "window drag injection is only supported on Windows hosts",
-            ))
-        }
+        self.op_drag(capture_id, sx, sy, ex, ey, steps)
     }
 
-    fn send_key(&self, target: &str, key: AllowedKey) -> Result<JsonValue, McpToolError> {
-        #[cfg(windows)]
-        {
-            let vk = match key {
-                AllowedKey::Escape => super::win32_live::VK_ESCAPE,
-                AllowedKey::Enter => super::win32_live::VK_RETURN,
-                AllowedKey::Space => super::win32_live::VK_SPACE,
-            };
-            let win = super::win32_live::select_window_for_target(self.game_pid, target)
-                .map_err(McpToolError::public)?;
-            super::win32_live::send_window_key(self.game_pid, win.handle, vk)
-                .map_err(McpToolError::public)?;
-            let key_str: &'static str = key.into();
-            Ok(json!({
-                "result": {
-                    "accepted": true,
-                    "key": key_str.to_ascii_lowercase(),
-                    "handle": win.handle
-                }
-            }))
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (target, key);
-            Err(McpToolError::public(
-                "window key injection is only supported on Windows hosts",
-            ))
-        }
+    fn send_key(&self, _target: &str, _key: AllowedKey) -> Result<JsonValue, McpToolError> {
+        self.op_send_key(_target, _key)
     }
 
     fn confirm_stage(
         &self,
-        capture_id: &str,
+        _capture_id: &str,
         stage: StartupStage,
-        confidence: f64,
-        note: Option<&str>,
+        _confidence: f64,
+        _note: Option<&str>,
     ) -> Result<JsonValue, McpToolError> {
-        let mut state = self.get_startup_state()?;
-        state["stage"] = serde_json::to_value(stage).unwrap_or_else(|_| json!("mainMenu"));
-        state["source"] = json!("aiConfirmed");
-        state["confidence"] = json!(confidence);
-        state["confirmedCaptureId"] = json!(capture_id);
-        state["note"] = json!(note);
-        Ok(state)
+        self.op_confirm_stage(_capture_id, stage, _confidence, _note)
     }
 
     fn wait_for_stage(
@@ -551,212 +248,91 @@ impl HostDispatchProvider for LiveHostBackend {
         stage: StartupStage,
         timeout_seconds: i64,
     ) -> Result<JsonValue, McpToolError> {
-        let deadline = Instant::now() + Duration::from_secs(timeout_seconds.clamp(1, 300) as u64);
-        let expected_json = serde_json::to_value(stage).unwrap_or_else(|_| json!("mainMenu"));
-        loop {
-            let state = self.get_startup_state()?;
-            if state["stage"] == expected_json || Instant::now() >= deadline {
-                return Ok(state);
-            }
-            thread::sleep(Duration::from_millis(250));
-        }
+        self.op_wait_for_stage(stage, timeout_seconds)
     }
 
     fn get_diagnostics(&self) -> Result<(JsonValue, Option<String>), McpToolError> {
-        let state = self.get_startup_state()?;
-        let logs = self.get_logs(None, 40)?;
-        let recent_lines = logs
-            .get("result")
-            .and_then(|r| r.get("lines"))
-            .cloned()
-            .unwrap_or_else(|| json!([]));
-
-        let module_names: Vec<String> = self
-            .get_game_modules()
-            .ok()
-            .and_then(|v| {
-                v.get("result")?
-                    .get("modules")?
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|m| m.get("name").and_then(JsonValue::as_str).map(String::from))
-                            .collect()
-                    })
-            })
-            .unwrap_or_default();
-
-        let cached = self.last_capture.lock();
-        let (last_cap_meta, png_opt) = if let Some(cap) = cached.as_ref() {
-            (cap.metadata.clone(), Some(cap.png_base64.clone()))
-        } else {
-            drop(cached);
-            match self.capture_live_window_impl("auto") {
-                Ok((meta, b64)) => (meta, Some(b64)),
-                Err(_) => (JsonValue::Null, None),
-            }
-        };
-
-        Ok((
-            json!({
-                "state": state,
-                "overlayModules": module_names,
-                "recentLogLines": recent_lines,
-                "lastCapture": last_cap_meta,
-                "generatedAtUtc": format_utc_now()
-            }),
-            png_opt,
-        ))
+        self.op_get_diagnostics()
     }
 
     fn get_runtime_state(&self) -> Result<JsonValue, McpToolError> {
-        let now = format_utc_now();
-        let loader_state = self.runtime_snapshot.as_ref().map(|snapshot| snapshot().map_err(McpToolError::public)).transpose()?;
-        let Some(root) = self.game_root.as_ref() else {
-            return Ok(json!({
-                "result": {
-                    "available": loader_state.is_some(),
-                    "fresh": loader_state.is_some(),
-                    "message": "gameRoot unavailable for filesystem inspection",
-                    "snapshot": {"loaderState": loader_state},
-                    "readAtUtc": now
-                }
-            }));
-        };
-        let simoder_dir = root.join("simoder");
-        let config_raw = fs::read_to_string(simoder_dir.join("config.toon")).ok();
-        let state_raw = fs::read_to_string(simoder_dir.join("state.toon")).ok();
-        let region_mods_raw = fs::read_to_string(simoder_dir.join("region_mods.toon")).ok();
-        let trust_raw = fs::read_to_string(simoder_dir.join("native_trust.toon")).ok();
-        let mods_dir = root.join("mods");
-        let mods = scan_mod_summaries(&mods_dir);
-        #[cfg(windows)]
-        let dev_console = Some(super::win32_live::inspect_developer_console_mode());
-        #[cfg(not(windows))]
-        let dev_console: Option<JsonValue> = None;
-
-        Ok(json!({
-            "result": {
-                "available": loader_state.is_some(),
-                "fresh": loader_state.is_some(),
-                "message": if loader_state.is_some() { "Loader and filesystem observations read now; component snapshots are not atomic" } else { "Runtime snapshot unavailable; snapshot contains filesystem observations only" },
-                "readAtUtc": now,
-                "snapshot": {
-                    "gamePid": self.game_pid,
-                    "gameRoot": root.display().to_string(),
-                    "modsDirectory": mods_dir.display().to_string(),
-                    "discoveredMods": mods,
-                    "configToon": config_raw,
-                    "stateToon": state_raw,
-                    "regionModsToon": region_mods_raw,
-                    "nativeTrustToon": trust_raw,
-                    "developerConsole": dev_console,
-                    "loaderState": loader_state,
-                }
-            }
-        }))
+        self.op_get_runtime_state()
     }
 
-    fn get_logs(&self, mod_id: Option<&str>, limit: i64) -> Result<JsonValue, McpToolError> {
-        let bounded = if limit <= 0 {
-            DEFAULT_LOG_TAIL_LINES as usize
-        } else {
-            limit.min(MAX_LOG_TAIL_LINES) as usize
-        };
-
-        let mut lines = Vec::new();
-        if let Some(simoder_dir) = self.simoder_dir() {
-            let log_path = simoder_dir.join("logs").join("sc13modloader.log");
-            if let Ok(file) = File::open(&log_path) {
-                let reader = BufReader::new(file);
-                let tag = mod_id.map(|id| format!("[{id}]"));
-                let mut matched = VecDeque::with_capacity(bounded);
-                for line in reader.lines().map_while(Result::ok) {
-                    if tag.as_ref().is_some_and(|tag| !line.contains(tag)) { continue; }
-                    if matched.len() == bounded { matched.pop_front(); }
-                    matched.push_back(line);
-                }
-                lines.extend(matched);
-            }
-        }
-
-        Ok(json!({
-            "result": {
-                "lines": lines,
-                "modId": mod_id,
-                "readAtUtc": format_utc_now()
-            }
-        }))
+    fn get_logs(&self, query: LogQuery<'_>) -> Result<JsonValue, McpToolError> {
+        self.op_get_logs(query)
     }
 
     fn get_capabilities(&self) -> JsonValue {
-        let mut caps = self.fallback.get_capabilities();
-        caps["result"]["eawebkitSemanticBridgeReady"] = json!(self.js_bridge.is_some());
-        caps["result"]["loaderControlReady"] = json!(self.mod_control.is_some());
-        caps["result"]["decoupledModToolsRegistered"] = json!(self.list_external_mod_tools().len());
-        caps["result"]["openScpExtensions"] = if self.js_bridge.is_some() {
-            json!(["simoder_inspect_sldelta", "simoder_eval_ui_bridge"])
-        } else {
-            json!(["simoder_inspect_sldelta"])
-        };
-        caps
+        self.op_get_capabilities()
     }
 
     fn get_service_info(&self) -> JsonValue {
-        self.fallback.get_service_info()
+        self.op_get_service_info()
     }
 
     fn unlock_debug_tools(
         &self,
-        _category: Option<u32>,
-        _ui_category: Option<u32>,
+        category: Option<u32>,
+        ui_category: Option<u32>,
     ) -> Result<JsonValue, McpToolError> {
-        Err(McpToolError::public("Live debug-tool overlay installation is unavailable"))
+        self.op_unlock_debug_tools(category, ui_category)
     }
 
-    fn get_bridge_telemetry(&self, _channel: Option<&str>) -> Result<JsonValue, McpToolError> {
-        Err(McpToolError::public("Live bridge telemetry is unavailable"))
+    fn get_bridge_telemetry(&self, channel: Option<&str>) -> Result<JsonValue, McpToolError> {
+        self.op_get_bridge_telemetry(channel)
     }
 
     fn inspect_sldelta(&self, payload_hex: &str) -> Result<JsonValue, McpToolError> {
-        self.fallback.inspect_sldelta(payload_hex)
+        self.op_inspect_sldelta(payload_hex)
     }
 
     fn eval_ui_bridge(&self, method: &str, verb: &str) -> Result<JsonValue, McpToolError> {
-        let _guard = self.session_mutex.lock();
-        let res = eval_router_op(
-            self.js_bridge.as_ref(),
-            json!({
-                "op": "eval-ui-bridge",
-                "method": method,
-                "verb": verb
-            }),
-            ROUTER_TIMEOUT_MS,
-        )?;
-        Ok(json!({ "result": res }))
+        self.op_eval_ui_bridge(method, verb)
     }
 
     fn get_build_tools(&self, category: Option<&str>) -> Result<JsonValue, McpToolError> {
-        self.get_build_tools_live(category)
+        self.op_get_build_tools(category)
     }
 
     fn select_tool(
         &self,
+        _tool_id: Option<u32>,
+        _deselect: bool,
+        _road_draw_type: Option<RoadDrawType>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_select_tool(_tool_id, _deselect, _road_draw_type)
+    }
+
+    fn select_tool_authorized(
+        &self,
         tool_id: Option<u32>,
         deselect: bool,
         road_draw_type: Option<RoadDrawType>,
+        permit: &ExecutionPermit<'_>,
     ) -> Result<JsonValue, McpToolError> {
-        self.select_tool_live(tool_id, deselect, road_draw_type)
+        self.op_select_tool_authorized(tool_id, deselect, road_draw_type, permit)
     }
 
     fn move_camera(
+        &self,
+        _x: f64,
+        _y: f64,
+        _z: f64,
+        _rotate: Option<f64>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_move_camera(_x, _y, _z, _rotate)
+    }
+
+    fn move_camera_authorized(
         &self,
         x: f64,
         y: f64,
         z: f64,
         rotate: Option<f64>,
+        permit: &ExecutionPermit<'_>,
     ) -> Result<JsonValue, McpToolError> {
-        self.move_camera_live(x, y, z, rotate)
+        self.op_move_camera_authorized(x, y, z, rotate, permit)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -770,7 +346,7 @@ impl HostDispatchProvider for LiveHostBackend {
         end_y: f64,
         steps: u32,
     ) -> Result<JsonValue, McpToolError> {
-        self.build_road_live(tool_id, draw_type, start_x, start_y, end_x, end_y, steps)
+        self.op_build_road(tool_id, draw_type, start_x, start_y, end_x, end_y, steps)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -784,7 +360,7 @@ impl HostDispatchProvider for LiveHostBackend {
         end_y: f64,
         steps: u32,
     ) -> Result<JsonValue, McpToolError> {
-        self.assign_zone_live(zone_type, tool_id, start_x, start_y, end_x, end_y, steps)
+        self.op_assign_zone(zone_type, tool_id, start_x, start_y, end_x, end_y, steps)
     }
 
     fn place_building(
@@ -794,17 +370,80 @@ impl HostDispatchProvider for LiveHostBackend {
         normalized_y: f64,
         rotate_steps: i32,
     ) -> Result<JsonValue, McpToolError> {
-        self.place_building_live(tool_id, normalized_x, normalized_y, rotate_steps)
+        self.op_place_building(tool_id, normalized_x, normalized_y, rotate_steps)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_road_authorized(
+        &self,
+        tool_id: Option<u32>,
+        draw_type: RoadDrawType,
+        start_x: f64,
+        start_y: f64,
+        end_x: f64,
+        end_y: f64,
+        steps: u32,
+        permit: &ExecutionPermit<'_>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_build_road_authorized(
+            tool_id, draw_type, start_x, start_y, end_x, end_y, steps, permit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assign_zone_authorized(
+        &self,
+        zone_type: ZoneType,
+        tool_id: Option<u32>,
+        start_x: f64,
+        start_y: f64,
+        end_x: f64,
+        end_y: f64,
+        steps: u32,
+        permit: &ExecutionPermit<'_>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_assign_zone_authorized(
+            zone_type, tool_id, start_x, start_y, end_x, end_y, steps, permit,
+        )
+    }
+
+    fn place_building_authorized(
+        &self,
+        tool_id: u32,
+        normalized_x: f64,
+        normalized_y: f64,
+        rotate_steps: i32,
+        permit: &ExecutionPermit<'_>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_place_building_authorized(tool_id, normalized_x, normalized_y, rotate_steps, permit)
+    }
+
+    fn click_authorized(
+        &self,
+        capture_id: &str,
+        normalized_x: f64,
+        normalized_y: f64,
+        permit: &ExecutionPermit<'_>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_click_authorized(capture_id, normalized_x, normalized_y, permit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drag_authorized(
+        &self,
+        capture_id: &str,
+        start_x: f64,
+        start_y: f64,
+        end_x: f64,
+        end_y: f64,
+        steps: u32,
+        permit: &ExecutionPermit<'_>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_drag_authorized(capture_id, start_x, start_y, end_x, end_y, steps, permit)
     }
 
     fn list_external_mod_tools(&self) -> Vec<ExternalModTool> {
-        let mut tools = self
-            .external_tools
-            .as_ref()
-            .map(|b| (b.list_tools)())
-            .unwrap_or_default();
-        tools.extend(self.fallback.list_external_mod_tools());
-        tools
+        self.op_list_external_mod_tools()
     }
 
     fn inspect_ui_tree(
@@ -814,7 +453,7 @@ impl HostDispatchProvider for LiveHostBackend {
         visible_only: bool,
         max_nodes: u32,
     ) -> Result<JsonValue, McpToolError> {
-        self.inspect_ui_tree_live(control_id, max_depth, visible_only, max_nodes)
+        self.op_inspect_ui_tree(control_id, max_depth, visible_only, max_nodes)
     }
 
     fn query_ui_dom(
@@ -823,11 +462,62 @@ impl HostDispatchProvider for LiveHostBackend {
         limit: u32,
         include_computed_style: bool,
     ) -> Result<JsonValue, McpToolError> {
-        self.query_ui_dom_live(selector, limit, include_computed_style)
+        self.op_query_ui_dom(selector, limit, include_computed_style)
     }
 
     fn get_ui_state(&self) -> Result<JsonValue, McpToolError> {
-        self.get_ui_state_live()
+        self.op_get_ui_state()
+    }
+
+    fn get_region_runtime(
+        &self,
+        sample_x: Option<f64>,
+        sample_y: Option<f64>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_get_region_runtime(sample_x, sample_y)
+    }
+
+    fn validate_region_mod(&self, mod_id: &str) -> Result<JsonValue, McpToolError> {
+        self.op_validate_region_mod(mod_id)
+    }
+
+    fn get_region_metadata(&self, template: Option<&str>) -> Result<JsonValue, McpToolError> {
+        self.op_get_region_metadata(template)
+    }
+
+    fn get_mod_settings(&self, mod_id: &str) -> Result<JsonValue, McpToolError> {
+        self.op_get_mod_settings(mod_id)
+    }
+
+    fn set_mod_settings(
+        &self,
+        _mod_id: &str,
+        _values: &serde_json::Map<String, JsonValue>,
+        _merge: bool,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_set_mod_settings(_mod_id, _values, _merge)
+    }
+
+    fn set_mod_settings_authorized(
+        &self,
+        mod_id: &str,
+        values: &serde_json::Map<String, JsonValue>,
+        merge: bool,
+        permit: &ExecutionPermit<'_>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_set_mod_settings_authorized(mod_id, values, merge, permit)
+    }
+
+    fn reset_mod_settings(&self, _mod_id: &str) -> Result<JsonValue, McpToolError> {
+        self.op_reset_mod_settings(_mod_id)
+    }
+
+    fn reset_mod_settings_authorized(
+        &self,
+        mod_id: &str,
+        permit: &ExecutionPermit<'_>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_reset_mod_settings_authorized(mod_id, permit)
     }
 
     fn invoke_external_mod_tool(
@@ -836,41 +526,10 @@ impl HostDispatchProvider for LiveHostBackend {
         arguments: &JsonValue,
         granted: &[String],
     ) -> Result<JsonValue, McpToolError> {
-        if self
-            .fallback
-            .list_external_mod_tools()
-            .iter()
-            .any(|t| t.definition.name == tool_name)
-        {
-            return self
-                .fallback
-                .invoke_external_mod_tool(tool_name, arguments, granted);
-        }
-        if let Some(bridge) = &self.external_tools {
-            return (bridge.invoke_tool)(tool_name, arguments, granted);
-        }
-        self.fallback
-            .invoke_external_mod_tool(tool_name, arguments, granted)
+        self.op_invoke_external_mod_tool(tool_name, arguments, granted)
     }
 }
 
 #[cfg(test)]
-mod loader_bridge_tests {
-    use super::*;
-
-    /// Propagate loader success and failure and expose only a real snapshot as fresh.
-    #[test]
-    fn loader_control_and_snapshot_use_host_callbacks() {
-        let backend = LiveHostBackend::new(1, None)
-            .with_mod_control(Some(Arc::new(|id, enabled| {
-                if id == "example.mod" && enabled { Ok(()) } else { Err("rejected".into()) }
-            })))
-            .with_runtime_snapshot(Some(Arc::new(|| Ok(json!({"authoringMods": [{"modId": "example.mod"}]})))));
-        assert_eq!(backend.get_capabilities()["result"]["loaderControlReady"], true);
-        assert_eq!(backend.set_mod_enabled("example.mod", true).unwrap()["result"]["enabled"], true);
-        assert!(backend.set_mod_enabled("unknown", false).is_err());
-        let state = backend.get_runtime_state().unwrap();
-        assert_eq!(state["result"]["fresh"], true);
-        assert_eq!(state["result"]["snapshot"]["loaderState"]["authoringMods"][0]["modId"], "example.mod");
-    }
-}
+#[cfg(test)]
+mod loader_bridge_tests;

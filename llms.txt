@@ -1,9 +1,10 @@
 # Simoder-DevTools-MCP
 
-> Existing legacy MCP/DevBridge implementation ownership; no native-mod migration is implied.
+> Optional native MCP devtool mod (`simoder_mcp.dll`) loaded inside the game, talking to Simoder through the ABI v2 host boundary. It is a developer surface, not part of the shipped `d3d9.dll` distribution.
 
-- [Build and ownership](README.md): prepared offline dependency restoration, component installation and validation limits.
+- [Build and ownership](README.md): offline dependency restoration, the tool inventory and validation limits.
 - [Package instructions](AGENTS.md): security and collaboration boundaries.
-- [Existing service guide](devtools/ai/README.md): protocol, broker and registration usage.
-- [Native session contracts](docs/native-session.md): current native session behavior.
-- [Runtime analysis](docs/runtime-analysis.md): existing diagnostic consumers.
+- [Native session contracts](docs/native-session.md): how a session is confirmed or loaded, and what the game must report first.
+- [Tool inventory](docs/tool-inventory.md): every built-in tool with its real inputs and preconditions.
+- [Runtime analysis](docs/runtime-analysis.md): in-process memory analysis, PE export and REA import.
+- [Definition of done](docs/ai/definition-of-done.md): the gates this repository is held to.

@@ -1,0 +1,38 @@
+[package]
+name = "simoder-autonomy"
+description = "DevTools-side cold-start entry and independent background-acceptance observer for the Simoder MCP fleet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "simoder_autonomy"
+
+[[bin]]
+name = "simoder-cold-start"
+path = "src/bin/simoder_cold_start.rs"
+
+[[bin]]
+name = "simoder-background-observer"
+path = "src/bin/simoder_background_observer.rs"
+
+[dependencies]
+base64 = "0.23.1"
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+simoder-mcp = { path = "../simoder-mcp" }
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

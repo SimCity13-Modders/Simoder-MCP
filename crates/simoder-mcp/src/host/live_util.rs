@@ -11,6 +11,19 @@ use serde_json::{Value as JsonValue, json};
 
 use crate::types::McpToolError;
 
+/// Drop top-level members whose value is JSON `null` from one host request.
+///
+/// Every named host operation decodes with `deny_unknown_fields`, so a member the operation does not
+/// declare must be *absent* rather than present-and-null. Building each packet from only the members
+/// its operation declares is the primary fix; this helper is the single serialization boundary that
+/// guarantees no null member can leak through a caller that still passes an optional field.
+pub(super) fn without_absent_members(mut packet: JsonValue) -> JsonValue {
+    if let Some(fields) = packet.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
+    packet
+}
+
 pub(super) fn parse_hex_address(raw: &str) -> Result<usize, McpToolError> {
     let trimmed = raw.trim();
     let hex_digits = trimmed
@@ -42,41 +55,42 @@ pub(super) fn scan_mod_summaries(mods_dir: &Path) -> Vec<JsonValue> {
         }
         let manifest_path = dir.join("mod.toml");
         let manifest_present = manifest_path.is_file();
-        let (mod_id, version, has_scripts, has_native) = if let Ok(raw) = fs::read_to_string(&manifest_path) {
-            let mut id = None;
-            let mut ver = None;
-            let mut section = "";
-            let mut scripts = false;
-            let mut native = false;
-            for line in raw.lines() {
-                let t = line.trim();
-                if t.is_empty() || t.starts_with('#') {
-                    continue;
-                }
-                if t.starts_with('[') && t.ends_with(']') {
-                    section = t;
-                    if t == "[scripts]" {
-                        scripts = true;
-                    } else if t == "[native]" {
-                        native = true;
+        let (mod_id, version, has_scripts, has_native) =
+            if let Ok(raw) = fs::read_to_string(&manifest_path) {
+                let mut id = None;
+                let mut ver = None;
+                let mut section = "";
+                let mut scripts = false;
+                let mut native = false;
+                for line in raw.lines() {
+                    let t = line.trim();
+                    if t.is_empty() || t.starts_with('#') {
+                        continue;
                     }
-                    continue;
-                }
-                if section == "[metadata]"
-                    && let Some((k, v)) = t.split_once('=')
-                {
-                    let val = v.trim().trim_matches('"').trim_matches('\'');
-                    match k.trim() {
-                        "id" => id = Some(val.to_string()),
-                        "version" => ver = Some(val.to_string()),
-                        _ => {}
+                    if t.starts_with('[') && t.ends_with(']') {
+                        section = t;
+                        if t == "[scripts]" {
+                            scripts = true;
+                        } else if t == "[native]" {
+                            native = true;
+                        }
+                        continue;
+                    }
+                    if section == "[metadata]"
+                        && let Some((k, v)) = t.split_once('=')
+                    {
+                        let val = v.trim().trim_matches('"').trim_matches('\'');
+                        match k.trim() {
+                            "id" => id = Some(val.to_string()),
+                            "version" => ver = Some(val.to_string()),
+                            _ => {}
+                        }
                     }
                 }
-            }
-            (id.unwrap_or_else(|| dir_name.clone()), ver, scripts, native)
-        } else {
-            (dir_name.clone(), None, false, false)
-        };
+                (id.unwrap_or_else(|| dir_name.clone()), ver, scripts, native)
+            } else {
+                (dir_name.clone(), None, false, false)
+            };
         out.push(json!({
             "directory": dir_name,
             "id": mod_id,

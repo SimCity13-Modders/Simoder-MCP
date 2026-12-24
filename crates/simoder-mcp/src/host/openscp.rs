@@ -4,7 +4,7 @@
 //! - Retail debug-tool unlock overlay descriptor (`sc-properties::debug_tools::build_debug_tools_overlay`),
 //! - 14-channel Backend <-> Frontend `EAWebKit` bridge telemetry snapshot,
 //! - Retail `SLDelta` v4 binary outer envelope parser (`0xFF020300`),
-//! - Validated `RequestGameData` / `PostGameCommand` bridge evaluator.
+//! - Validated `RequestGameData` diagnostics.
 
 use serde_json::{Value as JsonValue, json};
 
@@ -73,7 +73,9 @@ pub fn build_openscp_bridge_telemetry_snapshot(channel: Option<&str>) -> JsonVal
 }
 
 /// Parse and validate a hex-encoded retail `SLDelta` v4 binary payload into structured envelope records.
-pub fn decode_openscp_sldelta_v4_hex(payload_hex: &str) -> Result<(usize, JsonValue), McpToolError> {
+pub fn decode_openscp_sldelta_v4_hex(
+    payload_hex: &str,
+) -> Result<(usize, JsonValue), McpToolError> {
     let bytes = hex::decode(payload_hex.trim())
         .map_err(|e| McpToolError::public(format!("invalid SLDelta hex payload: {e}")))?;
     if bytes.len() < 4 {
