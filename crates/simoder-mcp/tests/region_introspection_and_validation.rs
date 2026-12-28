@@ -378,9 +378,9 @@ fn mod_settings_set_and_reset_require_session_mutate_and_owner_bound_contract() 
             "routes": ["mod-settings-get"],
             "authorizedRoutes": ["mod-settings-set", "mod-settings-reset"],
             "operations": [
-                {"op": "mod-settings-get", "ready": true},
-                {"op": "mod-settings-set", "ready": true},
-                {"op": "mod-settings-reset", "ready": true}
+                {"operation": "mod-settings-get", "ready": true},
+                {"operation": "mod-settings-set", "ready": true},
+                {"operation": "mod-settings-reset", "ready": true}
             ],
             "ownedCaptureReceipts": true
         },

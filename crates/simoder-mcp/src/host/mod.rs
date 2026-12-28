@@ -492,6 +492,20 @@ pub trait HostDispatchProvider: Send + Sync {
     /// Read the host's registered region environments, claim templates, and mod settings availability.
     fn get_region_metadata(&self, template: Option<&str>) -> Result<JsonValue, McpToolError>;
 
+    /// Inspect, preview, non-destructively upgrade, or full-reset a saved Schema 4 region (#191).
+    #[allow(clippy::too_many_arguments)]
+    fn region_upgrade(
+        &self,
+        action: &str,
+        phase: &str,
+        save_region_id: Option<u32>,
+        mod_id: Option<&str>,
+        region_name: Option<&str>,
+        apply_deposit_masks: Option<bool>,
+        confirm_full_reset: bool,
+        reason: Option<&str>,
+    ) -> Result<JsonValue, McpToolError>;
+
     /// Read one mod's persisted TOON settings through the Simoder host contract.
     fn get_mod_settings(&self, mod_id: &str) -> Result<JsonValue, McpToolError>;
 

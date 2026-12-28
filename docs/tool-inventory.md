@@ -31,9 +31,9 @@ absence.
 | Move camera | Requires semantic v7 and an armed SinglePlayer Sandbox scope: the active city must match the configured exact city or, in a sandbox-class scope, be a claimed SinglePlayer Sandbox city. Returns a dispatch receipt and any pose observed immediately afterward. Live runtime acceptance is pending. |
 | Select tool | Requires semantic v7 and an armed SinglePlayer Sandbox scope: the active city must match the configured exact city or, in a sandbox-class scope, be a claimed SinglePlayer Sandbox city. Accepts visible unlocked tools and allows an optional draw mode for road tools. Returns the dispatch receipt and any selection observed immediately afterward. Live runtime acceptance is pending. |
 | Create region and claim city | Owner-bound semantic v7 operations requiring an armed Sandbox scope. `simcity_create_sandbox_region` requires `sandboxClass` and an ACTIVE template (including mod-declared templates) and confirms through `CreateRegion` plus a Sandbox check; `simcity_claim_city` requires `sandboxClass` or a matching exact city scope and an unclaimed Sandbox box, confirming through `CreateBox` plus `isClaimed`. Names are allowlisted and the tools never auto-retry a partial outcome. Both were exercised live through the one-command QA flow on the production DLL (2026-12-23). |
-| Build road, assign zone and place building | Typed owner-bound requests with world coordinates and a bounded interaction step count. No build has a qualified background interaction seam yet, so the host validates the request and reports `missing-interaction-seam`; the tools stay unpublished. No OS-input fallback. |
-| Frame capture | Simoder samples the windowed D3D9 primary back buffer for a new presentation and issues a session-bound receipt on supporting hosts. Returns `no_frame` when no supported frame arrives. Frame capture was exercised live on the production host (2026-12-23); the wire frame is scaled by Simoder to fit 1280 × 720 (see [bounds and fidelity limits](#bounds-and-fidelity-limits)). |
-| Click and drag | Require a canonical `captureId` and normalized `0..=1` coordinates on the same owner-bound path. The current host validates and refuses them with `missing-interaction-seam` before dispatch. |
+| Build road, assign zone and place building | Typed owner-bound requests with finite world points, positive tool identity, steps `1..=256` and rotation `-16..=16`. The host validates the request at admission and then dispatches through its installed native interaction seam. No build currently installs a qualified seam, so the readiness catalogue reports `missing-interaction-seam`, the MCP catalog leaves the tools unpublished, and the host refuses before any game-thread job. When the host reports an operation ready, the matching tool is published and resolves to `verified-background`. No OS-input fallback. |
+| Frame capture | Simoder samples the windowed D3D9 primary back buffer for a new presentation and issues a session-bound receipt on supporting hosts. A minimized window cannot present: capture returns the last fresh frame from the same window binding as an explicitly stale image (`fresh:false`, `stale:true`, `staleReason:"minimized"`, original `capturedAtUnixMs`, `ageMs`, new non-receipt `captureId`) while it is at most 5 minutes old, and `no_frame` otherwise or when no frame was captured. A stale capture never issues a receipt and cannot bind a gesture. Frame capture was exercised live on the production host (2026-12-23); the wire frame is scaled by Simoder to fit 1280 × 720 (see [bounds and fidelity limits](#bounds-and-fidelity-limits)). |
+| Click and drag | Require a canonical, fresh `captureId` receipt for the caller's session and current window geometry plus normalized `0..=1` coordinates and bounded steps, all on the owner-bound interaction path. A stale minimized fallback has a new non-receipt identifier, so it can never authorize a gesture. No build currently installs a qualified seam, so the host reports `missing-interaction-seam` and the tools remain unpublished until a host reports them ready. |
 | UI tree, DOM, UI state, bridge telemetry | Named game observations. Telemetry requires the active Base hooks. |
 | UI bridge diagnostic | Allows these `RequestGameData` queries: `LatestBox`, `RegionID`, `ActiveCityUID`, `activeBoxId`, `isLoadingFinalized` and, in a finalized city, `camera`. |
 | Read-only diagnostics | `simcity_get_diagnostics` returns startup/overlay/log/capture fields plus the bounded `regionLoadDiagnostics` ring (`kind`/`reason`/`stage`/`regionId`/`cityUid`/`environment`/`code`/`resource`/`detail`/`line`, same log contract). Requires `session.read` only; the region ring comes from the host `region-diagnostics` route with `host-route-unavailable` fallback on older hosts. |
@@ -52,6 +52,12 @@ Every built-in catalog tool carries exactly one disposition:
   the static no-OS-input guard and, for `simcity_enter_game`,
   `simcity_load_city` and `simcity_capture_window`, by the independent observer
   harness ([background acceptance](background-acceptance.md)).
+- `host-gated:<reason>` — the tool is background-safe when the host reports its
+  owner-bound operation ready (`capabilities.operations[].ready: true`) and is
+  otherwise unavailable with `<reason>`. The five interaction tools are
+  `host-gated:missing-interaction-seam`; on a host without a qualified native
+  interaction seam they stay unpublished, and on a host that reports the
+  operation ready they resolve to `verified-background`.
 - `unavailable:<host reason>` — Simoder's operation-readiness catalogue refuses
   the operation on this build; the tool is not advertised and the reason is
   reported through `simoder_get_capabilities`.
@@ -64,14 +70,14 @@ operation remains tracked separately in [native sessions](native-session.md).
 
 | Tool | Disposition | Evidence |
 | --- | --- | --- |
-| `simcity_assign_zone` | unavailable:missing-interaction-seam | Simoder has no qualified background interaction seam for world mutation |
-| `simcity_build_road` | unavailable:missing-interaction-seam | Simoder has no qualified background interaction seam for world mutation |
+| `simcity_assign_zone` | host-gated:missing-interaction-seam | verified-background when the host reports `assign-zone` ready; otherwise unavailable:missing-interaction-seam — Simoder has no qualified background interaction seam for world mutation |
+| `simcity_build_road` | host-gated:missing-interaction-seam | verified-background when the host reports `build-road` ready; otherwise unavailable:missing-interaction-seam — Simoder has no qualified background interaction seam for world mutation |
 | `simcity_capture_window` | verified-background | observer harness + no-OS-input guard; live capture on the production host (2026-12-23) |
 | `simcity_claim_city` | verified-background | dispatcher only; scoped owner-bound operation; no OS input path; live QA flow on the production host (2026-12-23) |
-| `simcity_click` | unavailable:missing-interaction-seam | Simoder has no qualified background interaction seam for world mutation |
+| `simcity_click` | host-gated:missing-interaction-seam | verified-background when the host reports `click` ready; otherwise unavailable:missing-interaction-seam — Simoder has no qualified background interaction seam for world mutation |
 | `simcity_close_game` | verified-background | dispatcher only; no OS input path |
 | `simcity_create_sandbox_region` | verified-background | dispatcher only; scoped owner-bound operation; no OS input path; live QA flow on the production host (2026-12-23) |
-| `simcity_drag` | unavailable:missing-interaction-seam | Simoder has no qualified background interaction seam for world mutation |
+| `simcity_drag` | host-gated:missing-interaction-seam | verified-background when the host reports `drag` ready; otherwise unavailable:missing-interaction-seam — Simoder has no qualified background interaction seam for world mutation |
 | `simcity_enter_game` | verified-background | observer harness + no-OS-input guard; live host acceptance pending |
 | `simcity_get_build_tools` | verified-background | dispatcher only; no OS input path |
 | `simcity_get_diagnostics` | verified-background | dispatcher only; read-only (`session.read`, no `session.mutate`); includes `regionLoadDiagnostics` bounded ring (≤32 entries, same log contract; no OS input path) |
@@ -87,7 +93,7 @@ operation remains tracked separately in [native sessions](native-session.md).
 | `simcity_inspect_ui_tree` | verified-background | dispatcher only; no OS input path |
 | `simcity_load_city` | verified-background | observer harness + no-OS-input guard; live host acceptance on the production host (2026-12-23) |
 | `simcity_move_camera` | verified-background | dispatcher only; no OS input path; live host acceptance pending |
-| `simcity_place_building` | unavailable:missing-interaction-seam | Simoder has no qualified background interaction seam for world mutation |
+| `simcity_place_building` | host-gated:missing-interaction-seam | verified-background when the host reports `place-building` ready; otherwise unavailable:missing-interaction-seam — Simoder has no qualified background interaction seam for world mutation |
 | `simcity_query_ui_dom` | verified-background | dispatcher only; no OS input path |
 | `simcity_return_to_menu` | verified-background | dispatcher only; no OS input path |
 | `simcity_save_city` | verified-background | dispatcher only; no OS input path; live host acceptance pending |
@@ -116,10 +122,20 @@ operation remains tracked separately in [native sessions](native-session.md).
 | `simcity_send_key` | replaced-by:simcity_skip_intro | retired: use named game operations |
 | `simcity_confirm_stage` | replaced-by:simcity_get_startup_state | retired: observe the native stage |
 
-Live counts: 44 `verified-background`, 5 `unavailable:missing-interaction-seam`,
-0 `unavailable:missing-execution-scope`, 2 retired replacements. The live
-catalog advertises those 44 tools against a host that advertises every
-availability-ready route.
+Live counts: 44 `verified-background`, 5 `host-gated:missing-interaction-seam`,
+0 `unavailable:missing-interaction-seam`, 0 `unavailable:missing-execution-scope`,
+2 retired replacements. Against a host that advertises every availability-ready
+route but no interaction seam, the live catalog publishes the 44
+`verified-background` tools. Against a host whose `operations` catalogue reports
+the five interaction operations ready, it publishes all 49 built-in tools and the
+five resolve to `verified-background`.
+
+## Focus and minimized-window behavior
+
+Every built-in tool is audited for foreground/input behavior and minimized-window
+behavior in [focus and minimized behavior](focus-and-minimized.md). That table is
+machine-checked against `BuiltinToolId` by `tests/catalog_matrix.rs`; no tool
+activates or focuses the game window, moves the cursor or injects input.
 
 ## Cold start
 

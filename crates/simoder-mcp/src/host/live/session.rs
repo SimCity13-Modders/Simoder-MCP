@@ -28,6 +28,33 @@ impl LiveHostBackend {
         if self.contract_refusal().is_none() {
             available.extend(routes("authorizedRoutes").map(str::to_owned));
         }
+        // The per-operation readiness catalogue is authoritative when a host sends it: a
+        // `ready: true` entry publishes its operation (including owner-bound interaction
+        // operations once a native seam is installed) and a `ready: false` entry withdraws it with
+        // the host's concrete reason even if a route list named it. Older hosts without an
+        // `operations` catalogue keep the route-list behaviour.
+        if let Some(operations) = capabilities
+            .as_ref()
+            .and_then(|value| value.get("operations")?.as_array())
+        {
+            let contract_ready = self.contract_refusal().is_none();
+            for entry in operations {
+                let Some(name) = entry.get("operation").and_then(JsonValue::as_str) else {
+                    continue;
+                };
+                let ready = entry
+                    .get("ready")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                if ready {
+                    if contract_ready && !available.iter().any(|route| route == name) {
+                        available.push(name.to_owned());
+                    }
+                } else {
+                    available.retain(|route| route != name);
+                }
+            }
+        }
         Some(available)
     }
 

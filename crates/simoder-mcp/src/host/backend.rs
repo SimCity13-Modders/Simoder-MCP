@@ -422,6 +422,29 @@ impl HostDispatchProvider for StandardHostBackend {
         self.op_get_region_metadata(template)
     }
 
+    fn region_upgrade(
+        &self,
+        action: &str,
+        phase: &str,
+        save_region_id: Option<u32>,
+        mod_id: Option<&str>,
+        region_name: Option<&str>,
+        apply_deposit_masks: Option<bool>,
+        confirm_full_reset: bool,
+        reason: Option<&str>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.op_region_upgrade(
+            action,
+            phase,
+            save_region_id,
+            mod_id,
+            region_name,
+            apply_deposit_masks,
+            confirm_full_reset,
+            reason,
+        )
+    }
+
     fn get_mod_settings(&self, mod_id: &str) -> Result<JsonValue, McpToolError> {
         self.op_get_mod_settings(mod_id)
     }

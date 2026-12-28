@@ -18,12 +18,12 @@ impl BuiltinToolId {
                     "type": "object",
                     "properties": {
                         "zoneType": {"type": "string", "enum": ["residential", "commercial", "industrial", "unzone"]},
-                        "toolId": {"type": ["integer", "null"], "default": null},
+                        "toolId": {"type": ["integer", "null"], "minimum": 1, "maximum": 4294967295u64, "default": null},
                         "worldStartX": {"type": "number"},
                         "worldStartY": {"type": "number"},
                         "worldEndX": {"type": "number"},
                         "worldEndY": {"type": "number"},
-                        "steps": {"type": "integer", "default": 10}
+                        "steps": {"type": "integer", "default": 10, "minimum": 1, "maximum": 256}
                     },
                     "required": ["zoneType", "worldStartX", "worldStartY", "worldEndX", "worldEndY"]
                 }),
@@ -34,13 +34,13 @@ impl BuiltinToolId {
                 json!({
                     "type": "object",
                     "properties": {
-                        "toolId": {"type": ["integer", "null"], "default": null},
+                        "toolId": {"type": ["integer", "null"], "minimum": 1, "maximum": 4294967295u64, "default": null},
                         "drawType": {"type": "string", "enum": ["curvy", "straight", "grid", "arc", "circle"], "default": "straight"},
                         "worldStartX": {"type": "number"},
                         "worldStartY": {"type": "number"},
                         "worldEndX": {"type": "number"},
                         "worldEndY": {"type": "number"},
-                        "steps": {"type": "integer", "default": 12}
+                        "steps": {"type": "integer", "default": 12, "minimum": 1, "maximum": 256}
                     },
                     "required": ["worldStartX", "worldStartY", "worldEndX", "worldEndY"]
                 }),
@@ -81,7 +81,7 @@ impl BuiltinToolId {
                         "startY": {"type": "number"},
                         "endX": {"type": "number"},
                         "endY": {"type": "number"},
-                        "steps": {"type": "integer", "default": 12, "minimum": 4, "maximum": 40}
+                        "steps": {"type": "integer", "default": 12, "minimum": 1, "maximum": 256}
                     },
                     "required": ["captureId", "startX", "startY", "endX", "endY"]
                 }),
@@ -116,6 +116,24 @@ impl BuiltinToolId {
                 "Read declared mod region metadata from the Simoder host: registered environments, allocated claim-template entries, and per-city deposit ratings (coal/ore/oil/water) for Claim City. Reports ModSettings storage metadata (simoder/mod-settings/<modId>/settings.toon); use simoder_get_mod_settings, simoder_set_mod_settings, and simoder_reset_mod_settings for per-mod settings.",
                 json!({"type": "object", "properties": {"template": {"type": ["string", "null"], "default": null}}}),
                 ToolAnnotations::read_only(true),
+            ),
+            Self::SimCityRegionUpgrade => (
+                "Inspect, dry-run preview, non-destructively upgrade (missing trade links/proxies + optional deposit masks), or explicitly full-reset a saved Schema 4 region with automatic timestamped backups (#191). Writes are allowed only in main_menu or region_view; full-reset requires confirmFullReset=true.",
+                json!({
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": {"type": "string", "enum": ["status", "dry-run", "apply", "full-reset"]},
+                        "phase": {"type": "string", "enum": ["main_menu", "region_view", "city_view", "unknown"], "default": "region_view"},
+                        "saveRegionId": {"type": ["integer", "null"], "default": null},
+                        "modId": {"type": ["string", "null"], "default": null},
+                        "regionName": {"type": ["string", "null"], "default": null},
+                        "applyDepositMasks": {"type": ["boolean", "null"], "default": null},
+                        "confirmFullReset": {"type": "boolean", "default": false},
+                        "reason": {"type": ["string", "null"], "default": null}
+                    }
+                }),
+                ToolAnnotations::read_only(false),
             ),
             Self::SimCityGetRegionRuntime => (
                 "Inspect active Simoder region-engine runtime parameters (environment, PlayArea, ecoSide, physicsFace, controlMap4Cpu/physicsFace stride, external cZoningGrid dimensions, 0x0469A3F7 shader isolation status) and live game-thread terrain height buffers (CPU physics height, F0 original height, and per-city water level plane) plus F0 coordinate indices at optional (sampleX, sampleY). Fails closed when terrain is unloaded or outside the live x86 render loop.",
@@ -173,7 +191,7 @@ impl BuiltinToolId {
             ),
             Self::SimCityPlaceBuilding => (
                 "Request a building at a world position with explicit game rotation.",
-                json!({"type": "object", "properties": {"toolId": {"type": "integer"}, "worldX": {"type": "number"}, "worldY": {"type": "number"}, "rotateSteps": {"type": "integer", "default": 0}}, "required": ["toolId", "worldX", "worldY"]}),
+                json!({"type": "object", "properties": {"toolId": {"type": "integer", "minimum": 1, "maximum": 4294967295u64}, "worldX": {"type": "number"}, "worldY": {"type": "number"}, "rotateSteps": {"type": "integer", "default": 0, "minimum": -16, "maximum": 16}}, "required": ["toolId", "worldX", "worldY"]}),
                 ToolAnnotations::mutating(false, false),
             ),
             Self::SimCityQueryUiDom => (

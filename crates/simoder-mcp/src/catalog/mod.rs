@@ -95,6 +95,9 @@ pub enum BuiltinToolId {
     /// `simcity_get_regions`
     #[strum(to_string = "simcity_get_regions")]
     SimCityGetRegions,
+    /// `simcity_region_upgrade`
+    #[strum(to_string = "simcity_region_upgrade")]
+    SimCityRegionUpgrade,
     /// `simcity_get_startup_state`
     #[strum(to_string = "simcity_get_startup_state")]
     SimCityGetStartupState,
@@ -217,6 +220,7 @@ impl BuiltinToolId {
             Self::SimCityGetRegionMetadata => "region-metadata",
             Self::SimCityGetRegionRuntime => "region-runtime",
             Self::SimCityGetRegionTemplates => "region-templates",
+            Self::SimCityRegionUpgrade => "region-upgrade",
             Self::SimoderValidateRegionMod => "region-validate",
             Self::SimCityGetRegions => "regions",
             Self::SimCityGetWorldUnit => "world-unit",
@@ -277,7 +281,8 @@ impl BuiltinToolId {
             | Self::SimCityAssignZone
             | Self::SimCityPlaceBuilding
             | Self::SimoderSetModSettings
-            | Self::SimoderResetModSettings => McpGrant::SessionMutate,
+            | Self::SimoderResetModSettings
+            | Self::SimCityRegionUpgrade => McpGrant::SessionMutate,
 
             Self::SimCityGetWorldUnit | Self::SimCityGetWorldUnits | Self::SimCityGetBuildTools => {
                 McpGrant::WorldInspect

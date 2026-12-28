@@ -329,11 +329,7 @@ impl BuiltinToolId {
                 let sy = require_norm_f64(args, "startY")?;
                 let ex = require_norm_f64(args, "endX")?;
                 let ey = require_norm_f64(args, "endY")?;
-                let steps = args
-                    .get("steps")
-                    .and_then(JsonValue::as_i64)
-                    .unwrap_or(12)
-                    .clamp(4, 40) as u32;
+                let steps = optional_interaction_steps(args, 12)?;
                 match permit {
                     Some(permit) => host.drag_authorized(capture_id, sx, sy, ex, ey, steps, permit),
                     None => host.drag(capture_id, sx, sy, ex, ey, steps),
@@ -411,6 +407,36 @@ impl BuiltinToolId {
                 host.get_region_metadata(template)
                     .map(CallToolResult::success)
             }
+            Self::SimCityRegionUpgrade => {
+                let action = require_str(args, "action")?;
+                let phase = args
+                    .get("phase")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("region_view");
+                let save_region_id = args
+                    .get("saveRegionId")
+                    .and_then(JsonValue::as_u64)
+                    .and_then(|v| u32::try_from(v).ok());
+                let mod_id = args.get("modId").and_then(JsonValue::as_str);
+                let region_name = args.get("regionName").and_then(JsonValue::as_str);
+                let apply_deposit_masks = args.get("applyDepositMasks").and_then(JsonValue::as_bool);
+                let confirm_full_reset = args
+                    .get("confirmFullReset")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let reason = args.get("reason").and_then(JsonValue::as_str);
+                host.region_upgrade(
+                    action,
+                    phase,
+                    save_region_id,
+                    mod_id,
+                    region_name,
+                    apply_deposit_masks,
+                    confirm_full_reset,
+                    reason,
+                )
+                .map(CallToolResult::success)
+            }
             Self::SimoderValidateRegionMod => {
                 let mod_id = require_str(args, "modId")?;
                 host.validate_region_mod(mod_id)
@@ -475,16 +501,7 @@ impl BuiltinToolId {
                 host.get_build_tools(category).map(CallToolResult::success)
             }
             Self::SimCitySelectTool => {
-                let tool_id = match args.get("toolId") {
-                    None | Some(JsonValue::Null) => None,
-                    Some(value) => Some(
-                        value
-                            .as_u64()
-                            .and_then(|id| u32::try_from(id).ok())
-                            .filter(|id| *id != 0)
-                            .ok_or_else(|| McpToolError::public("toolId must be a positive u32"))?,
-                    ),
-                };
+                let tool_id = optional_positive_u32(args, "toolId")?;
                 let deselect = match args.get("deselect") {
                     None => false,
                     Some(value) => value
@@ -536,25 +553,13 @@ impl BuiltinToolId {
                 .map(CallToolResult::success)
             }
             Self::SimCityBuildRoad => {
-                let tool_id = args
-                    .get("toolId")
-                    .and_then(JsonValue::as_u64)
-                    .and_then(|v| u32::try_from(v).ok());
-                let draw_type = match args.get("drawType").and_then(JsonValue::as_str) {
-                    Some(raw) => raw
-                        .parse::<RoadDrawType>()
-                        .map_err(|_| McpToolError::public(format!("invalid drawType '{raw}'")))?,
-                    None => RoadDrawType::Straight,
-                };
+                let tool_id = optional_positive_u32(args, "toolId")?;
+                let draw_type = optional_road_draw_type(args, "drawType", RoadDrawType::Straight)?;
                 let sx = require_f64(args, "worldStartX")?;
                 let sy = require_f64(args, "worldStartY")?;
                 let ex = require_f64(args, "worldEndX")?;
                 let ey = require_f64(args, "worldEndY")?;
-                let steps = args
-                    .get("steps")
-                    .and_then(JsonValue::as_i64)
-                    .unwrap_or(12)
-                    .clamp(4, 40) as u32;
+                let steps = optional_interaction_steps(args, 12)?;
                 match permit {
                     Some(permit) => host
                         .build_road_authorized(tool_id, draw_type, sx, sy, ex, ey, steps, permit),
@@ -567,19 +572,12 @@ impl BuiltinToolId {
                 let zone_type: ZoneType = raw_zone
                     .parse()
                     .map_err(|_| McpToolError::public(format!("invalid zoneType '{raw_zone}'")))?;
-                let tool_id = args
-                    .get("toolId")
-                    .and_then(JsonValue::as_u64)
-                    .and_then(|v| u32::try_from(v).ok());
+                let tool_id = optional_positive_u32(args, "toolId")?;
                 let sx = require_f64(args, "worldStartX")?;
                 let sy = require_f64(args, "worldStartY")?;
                 let ex = require_f64(args, "worldEndX")?;
                 let ey = require_f64(args, "worldEndY")?;
-                let steps = args
-                    .get("steps")
-                    .and_then(JsonValue::as_i64)
-                    .unwrap_or(10)
-                    .clamp(4, 40) as u32;
+                let steps = optional_interaction_steps(args, 10)?;
                 match permit {
                     Some(permit) => host
                         .assign_zone_authorized(zone_type, tool_id, sx, sy, ex, ey, steps, permit),
@@ -588,14 +586,10 @@ impl BuiltinToolId {
                 .map(CallToolResult::success)
             }
             Self::SimCityPlaceBuilding => {
-                let tool_id = require_u32(args, "toolId")?;
+                let tool_id = require_positive_u32(args, "toolId")?;
                 let nx = require_f64(args, "worldX")?;
                 let ny = require_f64(args, "worldY")?;
-                let rotate_steps = args
-                    .get("rotateSteps")
-                    .and_then(JsonValue::as_i64)
-                    .unwrap_or(0)
-                    .clamp(-4, 4) as i32;
+                let rotate_steps = optional_rotation_steps(args)?;
                 match permit {
                     Some(permit) => {
                         host.place_building_authorized(tool_id, nx, ny, rotate_steps, permit)

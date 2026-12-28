@@ -9,6 +9,36 @@ static GAME_CALLS: AtomicUsize = AtomicUsize::new(0);
 static SCOPED_CALLS: AtomicUsize = AtomicUsize::new(0);
 static INVOKE_CALLS: AtomicUsize = AtomicUsize::new(0);
 static STATUS: AtomicUsize = AtomicUsize::new(SdResult::BufferSmall as usize);
+static API_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+const MISSING_SEAM_TEXT: &[u8] =
+    b"Simoder has no qualified background interaction seam for world mutation";
+
+extern "C" fn scoped_unavailable_operation(
+    _permit: *const GameOperationPermitRaw,
+    request: *const u8,
+    request_len: usize,
+    out_buf: *mut u8,
+    capacity: usize,
+    length: *mut usize,
+    id: *mut u64,
+    _: u32,
+) -> u32 {
+    // SAFETY: The FFI bridge supplies a live request slice and writable output buffer/scalars.
+    let request = unsafe { std::slice::from_raw_parts(request, request_len) };
+    let payload = if request.windows(b"capture-frame".len()).any(|w| w == b"capture-frame") {
+        b"no_frame".as_slice()
+    } else {
+        MISSING_SEAM_TEXT
+    };
+    let copy_len = payload.len().min(capacity);
+    // SAFETY: The bridge supplies writable buffers and output scalars for this call.
+    unsafe {
+        std::ptr::copy_nonoverlapping(payload.as_ptr(), out_buf, copy_len);
+        *length = copy_len;
+        *id = 0;
+    }
+    SdResult::CapabilityUnavailable as u32
+}
 
 extern "C" fn eval(
     _: *const u8,
@@ -107,6 +137,7 @@ extern "C" fn invoke(
 /// Oversized responses must not repeat host calls that may mutate game state.
 #[test]
 fn oversized_results_do_not_reexecute_host_operations() {
+    let _guard = API_TEST_LOCK.lock();
     static API: SdSemanticHostApiV2 = SdSemanticHostApiV2 {
         size: size_of::<SdSemanticHostApiV2>() as u32,
         version: 3,
@@ -203,5 +234,55 @@ fn oversized_results_do_not_reexecute_host_operations() {
         bridge(&permit, r#"{"op":"enter-menu"}"#, 100),
         Err(McpToolError::PublicMcp(_))
     ));
+    HOST_SEMANTIC_API_PTR.store(0, Ordering::Release);
+}
+
+/// `SdResult::CapabilityUnavailable` preserves concrete host refusal text (such as the missing
+/// interaction-seam detail) while still mapping `"no_frame"` to [`McpToolError::NoFrame`].
+#[test]
+fn scoped_capability_unavailable_preserves_host_detail_and_no_frame() {
+    let _guard = API_TEST_LOCK.lock();
+    static V7_UNAVAILABLE: SdSemanticHostApiV2 = SdSemanticHostApiV2 {
+        size: size_of::<SdSemanticHostApiV2>() as u32,
+        version: 7,
+        eval_ui_js: eval,
+        log_message: log,
+        list_mod_tools: list,
+        invoke_mod_tool: invoke,
+        set_mod_enabled: None,
+        runtime_snapshot: None,
+        install_debug_tool_overlay: None,
+        game_operation: None,
+        scoped_game_operation: Some(scoped_unavailable_operation),
+    };
+    HOST_SEMANTIC_API_PTR.store(&V7_UNAVAILABLE as *const _ as usize, Ordering::Release);
+    let bridge = host_scoped_game_operations().unwrap();
+    let lifecycle = crate::abi::NativeMcpLifecycle::new();
+    let owner = crate::abi::SdHandle {
+        slot: 1,
+        generation: 1,
+    };
+    assert_eq!(
+        lifecycle.prepare_v2(&crate::abi::SdHostApiV2::new(owner)),
+        SdResult::Ok
+    );
+    assert_eq!(lifecycle.admit_v2(owner), SdResult::Ok);
+    let auth = parking_lot::Mutex::new(crate::auth::McpAuthManager::default());
+    let session = {
+        let mut auth = auth.lock();
+        auth.register_full_session("test", "client", "token");
+        auth.authorize_execution("test", "token", &["session.mutate".into()])
+            .unwrap()
+    };
+    let permit = ExecutionPermit::new(owner, &lifecycle, &auth, session);
+
+    assert_eq!(
+        bridge(&permit, r#"{"op":"capture-frame"}"#, 100).unwrap_err(),
+        McpToolError::NoFrame
+    );
+    assert_eq!(
+        bridge(&permit, r#"{"op":"build-road"}"#, 100).unwrap_err(),
+        McpToolError::public(std::str::from_utf8(MISSING_SEAM_TEXT).unwrap())
+    );
     HOST_SEMANTIC_API_PTR.store(0, Ordering::Release);
 }

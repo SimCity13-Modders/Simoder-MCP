@@ -361,4 +361,29 @@ impl LiveHostBackend {
     ) -> Result<JsonValue, McpToolError> {
         self.game_operation_result(json!({"op": "region-metadata", "template": template}))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn op_region_upgrade(
+        &self,
+        action: &str,
+        phase: &str,
+        save_region_id: Option<u32>,
+        mod_id: Option<&str>,
+        region_name: Option<&str>,
+        apply_deposit_masks: Option<bool>,
+        confirm_full_reset: bool,
+        reason: Option<&str>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.game_operation_result(json!({
+            "op": "region-upgrade",
+            "action": action,
+            "phase": phase,
+            "saveRegionId": save_region_id,
+            "modId": mod_id,
+            "regionName": region_name,
+            "applyDepositMasks": apply_deposit_masks,
+            "confirmFullReset": confirm_full_reset,
+            "reason": reason,
+        }))
+    }
 }

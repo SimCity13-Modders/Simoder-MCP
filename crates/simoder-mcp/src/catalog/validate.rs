@@ -12,7 +12,16 @@ use crate::config::{
     max_wait_timeout_secs,
 };
 use crate::host::LogLevelFilter;
-use crate::types::McpToolError;
+use crate::types::{McpToolError, RoadDrawType};
+
+/// Smallest interaction step count accepted by the host (`1`).
+const MIN_INTERACTION_STEPS: i64 = 1;
+/// Largest interaction step count accepted by the host (`256`).
+const MAX_INTERACTION_STEPS: i64 = 256;
+/// Smallest building rotation step count accepted by the host (`-16`).
+const MIN_ROTATION_STEPS: i64 = -16;
+/// Largest building rotation step count accepted by the host (`16`).
+const MAX_ROTATION_STEPS: i64 = 16;
 
 /// Validate `offset` (`0..=999_999`) and `limit` (`1..=64`) for `simcity_get_world_units`.
 pub fn validate_world_pagination(offset: i64, limit: i64) -> Result<(), McpToolError> {
@@ -77,6 +86,78 @@ pub(super) fn require_u32(args: &JsonValue, field: &str) -> Result<u32, McpToolE
         .and_then(JsonValue::as_u64)
         .and_then(|v| u32::try_from(v).ok())
         .ok_or_else(|| McpToolError::public(format!("missing required uint32 argument '{field}'")))
+}
+
+/// Require a positive (`>= 1`) `u32` identifier, failing closed on zero, negative, or non-integer
+/// values.
+pub(super) fn require_positive_u32(args: &JsonValue, field: &str) -> Result<u32, McpToolError> {
+    args.get(field)
+        .and_then(JsonValue::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v != 0)
+        .ok_or_else(|| McpToolError::public(format!("{field} must be a positive u32")))
+}
+
+/// Parse an optional positive (`>= 1`) `u32` identifier; absent or `null` yields `Ok(None)`, while
+/// any other non-positive or wrong-typed value fails closed.
+pub(super) fn optional_positive_u32(
+    args: &JsonValue,
+    field: &str,
+) -> Result<Option<u32>, McpToolError> {
+    match args.get(field) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| *v != 0)
+            .map(Some)
+            .ok_or_else(|| McpToolError::public(format!("{field} must be a positive u32"))),
+    }
+}
+
+/// Parse an optional [`RoadDrawType`] with a default when absent or `null`, failing closed on
+/// non-string or unrecognized values.
+pub(super) fn optional_road_draw_type(
+    args: &JsonValue,
+    field: &str,
+    default: RoadDrawType,
+) -> Result<RoadDrawType, McpToolError> {
+    match args.get(field) {
+        None | Some(JsonValue::Null) => Ok(default),
+        Some(JsonValue::String(raw)) => raw
+            .parse::<RoadDrawType>()
+            .map_err(|_| McpToolError::public(format!("invalid {field} '{raw}'"))),
+        Some(_) => Err(McpToolError::public(format!(
+            "{field} must be a road draw type string"
+        ))),
+    }
+}
+
+/// Parse an optional interaction `steps` count aligned with the host's `1..=256` bound.
+pub(super) fn optional_interaction_steps(
+    args: &JsonValue,
+    default: u32,
+) -> Result<u32, McpToolError> {
+    match args.get("steps") {
+        None | Some(JsonValue::Null) => Ok(default),
+        Some(value) => value
+            .as_i64()
+            .filter(|v| (MIN_INTERACTION_STEPS..=MAX_INTERACTION_STEPS).contains(v))
+            .map(|v| v as u32)
+            .ok_or_else(|| McpToolError::public("steps must be an integer within 1..=256")),
+    }
+}
+
+/// Parse an optional building `rotateSteps` count aligned with the host's `-16..=16` bound.
+pub(super) fn optional_rotation_steps(args: &JsonValue) -> Result<i32, McpToolError> {
+    match args.get("rotateSteps") {
+        None | Some(JsonValue::Null) => Ok(0),
+        Some(value) => value
+            .as_i64()
+            .filter(|v| (MIN_ROTATION_STEPS..=MAX_ROTATION_STEPS).contains(v))
+            .map(|v| v as i32)
+            .ok_or_else(|| McpToolError::public("rotateSteps must be an integer within -16..=16")),
+    }
 }
 
 pub(super) fn require_i64(args: &JsonValue, field: &str) -> Result<i64, McpToolError> {

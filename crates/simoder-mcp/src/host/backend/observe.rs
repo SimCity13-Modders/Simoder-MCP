@@ -240,6 +240,38 @@ impl StandardHostBackend {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn op_region_upgrade(
+        &self,
+        action: &str,
+        phase: &str,
+        save_region_id: Option<u32>,
+        mod_id: Option<&str>,
+        region_name: Option<&str>,
+        apply_deposit_masks: Option<bool>,
+        confirm_full_reset: bool,
+        reason: Option<&str>,
+    ) -> Result<JsonValue, McpToolError> {
+        self.record_and_check(
+            "region-upgrade",
+            json!({
+                "action": action,
+                "phase": phase,
+                "saveRegionId": save_region_id,
+                "modId": mod_id,
+                "regionName": region_name,
+                "applyDepositMasks": apply_deposit_masks,
+                "confirmFullReset": confirm_full_reset,
+                "reason": reason,
+            }),
+            json!({
+                "availableBaselines": [],
+                "saveRegionId": save_region_id,
+                "ledger": null,
+            }),
+        )
+    }
+
     pub(super) fn op_get_mod_settings(&self, mod_id: &str) -> Result<JsonValue, McpToolError> {
         self.record_and_check(
             "mod-settings-get",

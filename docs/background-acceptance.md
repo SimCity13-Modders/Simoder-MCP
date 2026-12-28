@@ -11,7 +11,7 @@ activation, a cursor move or injected input.
 | --- | --- |
 | `simoder-background-observer` (`crates/simoder-autonomy`) | Independent process. Installs process-wide low-level mouse/keyboard hooks, samples the foreground window, cursor and last input tick on a bounded interval, and writes a JSON report. |
 | `tests/background_harness.rs` | Starts the observer, waits for its ready handshake, drives `simcity_enter_game`, `simcity_load_city` and `simcity_capture_window` against the synthetic host bridge, stops the observer and checks the independent report. |
-| `tests/capture_window_acceptance.rs` (MCP crate) | Obscured window returns a frame; minimized window returns the structured `no_frame` error. |
+| `tests/capture_window_acceptance.rs` (MCP crate) | Obscured window returns a fresh frame; minimized window forwards an explicitly stale last frame (`fresh:false`, `stale:true`) or returns the structured `no_frame` error when none is available. |
 | `tests/no_os_input_paths.rs` | Static guard: neither crate declares an input-injection, activation or desktop-capture API. |
 | `tests/bridge_launch_guard.rs` | Deterministic regression: the Codex bridge never launches a URI or a process. It always scans the checked-in snapshot and also scans the live script when `SIMODER_MCP_BRIDGE` or the workspace configuration checkout provides it. |
 
@@ -70,8 +70,8 @@ The combined report contains:
   observer `observerProcessId`.
 - `mcpOperations`: the `simcity_enter_game`, `simcity_load_city` and
   `simcity_capture_window` results observed by the harness.
-- `captureState`: `obscured: frame`, `minimized: no_frame`,
-  `obscuredAfterMinimized: frame`.
+- `captureState`: `obscured: frame`, `minimized: no_frame` (or the explicit stale-frame state
+  when a qualifying last frame exists), `obscuredAfterMinimized: frame`.
 - `qualified`: the measured window was uncontaminated and unchanged.
 
 The observer session itself is also persisted by the binary
@@ -87,8 +87,9 @@ cargo run -p simoder-autonomy --bin simoder-background-observer -- `
 
 Proven on the MCP side: the MCP server's `enter_game`, `load_city` and
 `capture_window` dispatch paths take no activation, cursor movement or injected
-input path, and the capture contract returns a frame for an obscured window and
-`no_frame` for a minimized window.
+input path, and the capture contract returns a fresh frame for an obscured window and
+either an explicitly stale last frame or `no_frame` for a minimized window. The broader per-tool
+focus/minimized audit is in [focus and minimized](focus-and-minimized.md).
 
 Not proven here: the installed game. The synthetic host owns the window state and
 the synthetic capture, so the *real* obscured/minimized acceptance, the real

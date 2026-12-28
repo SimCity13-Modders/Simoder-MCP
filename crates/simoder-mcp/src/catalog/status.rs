@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Per-tool background disposition (`verified-background`, `unavailable:<reason>`,
-//! `replaced-by:<tool>`) and the retired-name replacements that the maintained
+//! Per-tool background disposition (`verified-background`, `host-gated:<reason>`,
+//! `unavailable:<reason>`, `replaced-by:<tool>`) and the retired-name replacements that the maintained
 //! [tool inventory](../../../../docs/tool-inventory.md) must reproduce.
 //!
 //! The disposition is the single source of truth for the catalog matrix. The integration test
@@ -32,6 +32,16 @@ pub const MISSING_EXECUTION_SCOPE_DETAIL: &str =
 pub enum ToolDisposition {
     /// The MCP server handles the tool without Windows activation, cursor movement, or input.
     VerifiedBackground,
+    /// The tool is background-safe when the host advertises its owner-bound operation ready, and
+    /// otherwise unavailable with this host readiness reason. The live catalog gates publication
+    /// on the host's `routes`/`operations` readiness, never on a static availability claim.
+    HostGated {
+        /// Stable host readiness reason token used while the host does not report the operation
+        /// ready (`missing-interaction-seam`).
+        reason: &'static str,
+        /// Host-provided explanation a client can report verbatim while unavailable.
+        detail: &'static str,
+    },
     /// The host refuses the tool's operation with this concrete reason.
     Unavailable {
         /// Stable host readiness reason token (`missing-interaction-seam`, ...).
@@ -52,6 +62,7 @@ impl ToolDisposition {
     pub fn label(self) -> String {
         match self {
             Self::VerifiedBackground => "verified-background".to_owned(),
+            Self::HostGated { reason, .. } => format!("host-gated:{reason}"),
             Self::Unavailable { reason, .. } => format!("unavailable:{reason}"),
             Self::ReplacedBy { tool } => format!("replaced-by:{tool}"),
         }
@@ -63,8 +74,22 @@ impl ToolDisposition {
             Self::VerifiedBackground => {
                 "The MCP server dispatch path performs no Windows activation, cursor move or input"
             }
+            Self::HostGated { detail, .. } => detail,
             Self::Unavailable { detail, .. } => detail,
             Self::ReplacedBy { .. } => "Use the named replacement operation",
+        }
+    }
+
+    /// Resolve this disposition against the host's reported readiness for the tool's operation.
+    ///
+    /// A [`Self::HostGated`] tool becomes [`Self::VerifiedBackground`] only when the host reports
+    /// its operation ready; otherwise it remains unavailable with the concrete host reason. All
+    /// other dispositions are independent of host operation readiness.
+    pub const fn for_host_ready(self, ready: bool) -> Self {
+        match self {
+            Self::HostGated { reason, detail } if !ready => Self::Unavailable { reason, detail },
+            Self::HostGated { .. } => Self::VerifiedBackground,
+            other => other,
         }
     }
 }
@@ -86,7 +111,7 @@ impl BuiltinToolId {
             | Self::SimCityDrag
             | Self::SimCityBuildRoad
             | Self::SimCityAssignZone
-            | Self::SimCityPlaceBuilding => ToolDisposition::Unavailable {
+            | Self::SimCityPlaceBuilding => ToolDisposition::HostGated {
                 reason: MISSING_INTERACTION_SEAM,
                 detail: MISSING_INTERACTION_SEAM_DETAIL,
             },
@@ -127,12 +152,43 @@ mod tests {
             let label = tool.disposition().label();
             assert!(
                 label == "verified-background"
+                    || label.starts_with("host-gated:")
                     || label.starts_with("unavailable:")
                     || label.starts_with("replaced-by:"),
                 "{} has undocumented label {label}",
                 tool.as_str()
             );
         }
+    }
+
+    /// A host-gated tool is available only when the host reports its operation ready; all other
+    /// dispositions keep their independent meaning.
+    #[test]
+    fn host_gated_tools_follow_the_hosts_reported_readiness() {
+        for tool in [
+            BuiltinToolId::SimCityClick,
+            BuiltinToolId::SimCityDrag,
+            BuiltinToolId::SimCityBuildRoad,
+            BuiltinToolId::SimCityAssignZone,
+            BuiltinToolId::SimCityPlaceBuilding,
+        ] {
+            let gated = tool.disposition();
+            assert!(matches!(gated, ToolDisposition::HostGated { .. }));
+            assert_eq!(
+                gated.for_host_ready(true),
+                ToolDisposition::VerifiedBackground
+            );
+            assert_eq!(
+                gated.for_host_ready(false).label(),
+                "unavailable:missing-interaction-seam"
+            );
+        }
+        let ready_tool = BuiltinToolId::SimCityMoveCamera.disposition();
+        assert_eq!(ready_tool, ToolDisposition::VerifiedBackground);
+        assert_eq!(
+            ready_tool.for_host_ready(false),
+            ToolDisposition::VerifiedBackground
+        );
     }
 
     /// The retired names carry a canonical replacement that still exists in the catalog.

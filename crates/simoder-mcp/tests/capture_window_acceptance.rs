@@ -2,10 +2,11 @@
 
 //! MCP-side acceptance cases for `simcity_capture_window` against a synthetic host bridge.
 //!
-//! The host owns the window state: capturing an obscured window returns a fresh renderer frame,
-//! while a minimized window presents nothing and returns the structured `no_frame` error. These
-//! fixtures exercise the MCP request/response path only; the request carries no window or desktop
-//! parameter and no image is produced by the MCP server itself.
+//! The host owns the window state: capturing an obscured window returns a fresh renderer frame, a
+//! minimized window returns either an explicitly stale last frame (`fresh:false`, `stale:true`) or
+//! the structured `no_frame` error when no last frame is available. These fixtures exercise the MCP
+//! request/response path only; the request carries no window or desktop parameter and no image is
+//! produced by the MCP server itself.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -20,9 +21,13 @@ use simoder_mcp::{
 const OBSCURED: u8 = 0;
 /// Synthetic window state: the game window is minimized and presents no new frame.
 const MINIMIZED: u8 = 1;
+/// Synthetic window state: minimized, with a last fresh frame available as a stale fallback.
+const STALE: u8 = 2;
 
 /// Host-issued frame identity used by the fixture.
 const CAPTURE_ID: &str = "00000000000000aa";
+/// Non-receipt identity used for the explicitly stale minimized frame.
+const STALE_CAPTURE_ID: &str = "00000000000000ab";
 /// Opaque base64 frame payload; the MCP server must forward it unchanged.
 const FIXTURE_PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -43,6 +48,25 @@ fn capture_reply(window: u8, packet: &JsonValue) -> Result<String, simoder_mcp::
     assert_eq!(packet["op"], "capture-frame");
     if window == MINIMIZED {
         return Err(simoder_mcp::McpToolError::NoFrame);
+    }
+    if window == STALE {
+        return Ok(json!({"ok":true,"result":{
+            "metadata":{
+                "captureId":STALE_CAPTURE_ID,
+                "capturedAtUnixMs":5,
+                "ageMs":7000,
+                "fresh":false,
+                "stale":true,
+                "staleReason":"minimized",
+                "width":1,
+                "height":1,
+                "frameWidth":1,
+                "frameHeight":1,
+                "source":"d3d9_back_buffer"
+            },
+            "pngBase64":FIXTURE_PNG
+        }})
+        .to_string());
     }
     Ok(json!({"ok":true,"result":{
         "metadata":{
@@ -155,6 +179,25 @@ fn minimized_then_obscured_capture_recovers_in_the_same_session() {
     let result = capture(&engine, json!({}));
     assert_eq!(result["isError"], false);
     assert_eq!(result["structuredContent"]["captureId"], CAPTURE_ID);
+}
+
+/// A minimized stale last-frame is forwarded with its explicit stale flags; MCP never rewrites it
+/// into a fresh frame.
+#[test]
+fn minimized_stale_last_frame_is_forwarded_without_claiming_freshness() {
+    let engine = engine_for(Arc::new(AtomicU8::new(STALE)));
+    let result = capture(&engine, json!({}));
+    assert_eq!(result["isError"], false);
+    let metadata = &result["structuredContent"];
+    assert_eq!(metadata["captureId"], STALE_CAPTURE_ID);
+    assert_eq!(metadata["fresh"], false);
+    assert_eq!(metadata["stale"], true);
+    assert_eq!(metadata["staleReason"], "minimized");
+    assert_eq!(metadata["capturedAtUnixMs"], 5);
+    assert_eq!(metadata["ageMs"], 7000);
+    assert_eq!(result["content"][1]["type"], "image");
+    assert_eq!(result["content"][1]["mimeType"], "image/png");
+    assert_eq!(result["content"][1]["data"], FIXTURE_PNG);
 }
 
 /// The MCP request carries only the renderer selector; no window handle, rectangle or desktop input.

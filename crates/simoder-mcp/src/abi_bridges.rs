@@ -259,10 +259,15 @@ pub(crate) fn host_scoped_game_operations() -> Option<crate::host::AuthorizedGam
         {
             return Err(McpToolError::NoFrame);
         }
-        if result == SdResult::Denied as u32 && (1..=output.len()).contains(&length) {
-            return Err(McpToolError::public(String::from_utf8_lossy(
-                &output[..length],
-            )));
+        if matches!(
+            SdResult::from_repr(result),
+            Some(SdResult::Denied | SdResult::CapabilityUnavailable)
+        ) && (1..=output.len()).contains(&length)
+        {
+            let detail = String::from_utf8_lossy(&output[..length]);
+            if !detail.trim().is_empty() {
+                return Err(McpToolError::public(detail));
+            }
         }
         let reason = match SdResult::from_repr(result) {
             Some(SdResult::Denied) => "Game operation authority was revoked, busy, or stale",

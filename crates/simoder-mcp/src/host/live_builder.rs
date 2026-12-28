@@ -19,8 +19,25 @@ impl LiveHostBackend {
         packet: JsonValue,
     ) -> Result<JsonValue, McpToolError> {
         let deadline = Instant::now() + Duration::from_millis(u64::from(ROUTER_TIMEOUT_MS));
-        self.submit_scoped_operation(permit, packet, deadline)
-            .map(|receipt| json!({ "result": receipt }))
+        let receipt = self.submit_scoped_operation(permit, packet, deadline)?;
+        match receipt.get("dispatchState").and_then(JsonValue::as_str) {
+            Some("returned" | "queued" | "running") => Ok(json!({ "result": receipt })),
+            Some("indeterminate") => Err(McpToolError::GameOperationIndeterminate(
+                receipt
+                    .get("operationId")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned(),
+            )),
+            Some("rejected" | "cancelled") => Err(McpToolError::public(
+                receipt
+                    .get("reason")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("the host did not apply the interaction")
+                    .to_owned(),
+            )),
+            _ => Err(McpToolError::public("Invalid host game-operation receipt")),
+        }
     }
 
     /// Submit a road segment under the caller's permit; the host decides whether a seam exists.

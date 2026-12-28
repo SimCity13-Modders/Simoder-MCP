@@ -169,16 +169,31 @@ check covers the frame binding. Camera and scene continuity need separate
 validation before gesture dispatch. Earlier hosts can still return images for
 observation.
 
+When the game window is minimized, the renderer cannot present a new frame. If a fresh frame was
+captured in the same window binding within the last 5 minutes, the host returns that last frame
+as an explicitly stale image: metadata carries `fresh: false`, `stale: true`,
+`staleReason: "minimized"`, the original `capturedAtUnixMs`, the current `ageMs`, and a new
+`captureId` that is never added to the receipt ledger. Without such a frame the capture returns
+`no_frame`. A stale frame is never presented as fresh and its identifier cannot pass
+`capture-status` or authorize a gesture.
+
 `simcity_build_road`, `simcity_assign_zone`, `simcity_place_building`,
 `simcity_click` and `simcity_drag` use the same owner-bound permit as the other
-city actions. The host validates the request at admission (finite world
-coordinates, a canonical `captureId`, normalized `0..=1` gesture coordinates and
-a bounded interaction step count) and then applies it through its own interaction
-primitives. No build has a qualified background interaction seam yet, so those
-five tools report `Simoder has no qualified background interaction seam for world
-mutation` and are not published. They never fall back to OS input or desktop
-capture. A host that refuses them publishes the reason through
-`simoder_get_capabilities` in `gameOperations.operations`.
+city actions. The host validates the request at admission: the armed Sandbox scope, finite world
+points, a canonical fresh `captureId` receipt for the caller's session and current window
+geometry, normalized `0..=1` gesture coordinates, positive tool identity, steps `1..=256` and
+rotation steps `-16..=16`. An admitted request is then applied by the host's installed native
+interaction seam on the owning game thread (no OS input or window activation); a seam that queues
+work reports `settled: false`, and the receipt then carries an `unobserved` postcondition instead
+of claiming a change. The receipt includes the admitted Sandbox target, the operation name, the
+typed postcondition (`unit-snapshot` before/after for road and building placement, `zone-lots`
+before/after for zoning, `tool-selection` before/after for gestures) and the bounded seam receipt.
+No build currently installs a qualified native seam, so the readiness catalogue reports
+`missing-interaction-seam` for all five and the tools are not published. When a host reports an
+operation ready in `capabilities.operations`, MCP publishes that tool; when it reports `ready:
+false` or names no seam, the tool stays unpublished and `simoder_get_capabilities` reports the
+host reason. They never fall back to OS input or desktop capture. Focus and minimized-window
+behavior per tool is documented in [focus and minimized](focus-and-minimized.md).
 
 `simcity_create_sandbox_region` and `simcity_claim_city` are owner-bound
 semantic v7 operations that require an armed Sandbox scope. Region creation

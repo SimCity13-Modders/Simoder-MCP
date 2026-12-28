@@ -84,8 +84,12 @@ and its wire frame is scaled to fit 1280 × 720; see the
 Loading, returning to the menu and closing the game require the one-city Sandbox scope
 and were exercised live on the production host; saving the city and moving the camera
 require the same scope and have fixture coverage only.
-The five world/gesture tools stay unavailable until Simoder qualifies a background
-interaction seam. Cold start is no longer an MCP tool: the on-demand
+The five world/gesture tools are host-gated: they stay unpublished and report
+`missing-interaction-seam` until Simoder qualifies a background interaction seam, then become
+available as `verified-background` when the host reports their operations ready. Every tool's
+focus/input and minimized-window behavior is audited in
+[focus and minimized behavior](docs/focus-and-minimized.md); no tool activates or focuses the game
+window, moves the cursor or injects OS input. Cold start is no longer an MCP tool: the on-demand
 `simoder-cold-start` DevTools program (see below) requests the EA superlink outside
 the game install and reports installation/login/update/consent blocks.
 
